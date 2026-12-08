@@ -100,6 +100,13 @@ func (s *BoltStore) ListEnvironments() ([]*Environment, error) {
 	return envs, err
 }
 
+func (s *BoltStore) invalidateDefaultEnvCache() {
+	s.defaultEnvMu.Lock()
+	s.defaultEnv = nil
+	s.defaultEnvCached = false
+	s.defaultEnvMu.Unlock()
+}
+
 // SaveEnvironment creates or updates an environment. If env.IsDefault is true,
 // other environments will have their default flag cleared.
 func (s *BoltStore) SaveEnvironment(env *Environment) error {
@@ -113,7 +120,7 @@ func (s *BoltStore) SaveEnvironment(env *Environment) error {
 	}
 	env.UpdatedAt = now
 
-	return s.db.Update(func(tx *bbolt.Tx) error {
+	err := s.db.Update(func(tx *bbolt.Tx) error {
 		b := tx.Bucket(bucketEnvironments)
 		if b == nil {
 			return fmt.Errorf("bucket %s does not exist", bucketEnvironments)
@@ -163,6 +170,10 @@ func (s *BoltStore) SaveEnvironment(env *Environment) error {
 		}
 		return b.Put([]byte(env.ID), data)
 	})
+	if err == nil {
+		s.invalidateDefaultEnvCache()
+	}
+	return err
 }
 
 // DeleteEnvironment deletes an environment by ID. Returns ErrCannotDeleteLastEnvironment
@@ -172,7 +183,7 @@ func (s *BoltStore) DeleteEnvironment(id string) error {
 		return fmt.Errorf("%w: environment id cannot be empty", ErrInvalidInput)
 	}
 
-	return s.db.Update(func(tx *bbolt.Tx) error {
+	err := s.db.Update(func(tx *bbolt.Tx) error {
 		b := tx.Bucket(bucketEnvironments)
 		if b == nil {
 			return ErrEnvironmentNotFound
@@ -213,11 +224,23 @@ func (s *BoltStore) DeleteEnvironment(id string) error {
 
 		return nil
 	})
+	if err == nil {
+		s.invalidateDefaultEnvCache()
+	}
+	return err
 }
 
 // GetDefaultEnvironment retrieves the default environment. If none is explicitly marked default,
-// the first available environment is returned.
+// the first available environment is returned. Results are cached in memory and invalidated on mutations.
 func (s *BoltStore) GetDefaultEnvironment() (*Environment, error) {
+	s.defaultEnvMu.RLock()
+	if s.defaultEnvCached && s.defaultEnv != nil {
+		envCopy := *s.defaultEnv
+		s.defaultEnvMu.RUnlock()
+		return &envCopy, nil
+	}
+	s.defaultEnvMu.RUnlock()
+
 	var defaultEnv *Environment
 	var firstEnv *Environment
 
@@ -247,11 +270,17 @@ func (s *BoltStore) GetDefaultEnvironment() (*Environment, error) {
 		return nil, err
 	}
 
-	if defaultEnv != nil {
-		return defaultEnv, nil
+	res := defaultEnv
+	if res == nil {
+		res = firstEnv
 	}
-	if firstEnv != nil {
-		return firstEnv, nil
+	if res != nil {
+		s.defaultEnvMu.Lock()
+		cachedCopy := *res
+		s.defaultEnv = &cachedCopy
+		s.defaultEnvCached = true
+		s.defaultEnvMu.Unlock()
+		return res, nil
 	}
 	return nil, ErrEnvironmentNotFound
 }
@@ -263,7 +292,7 @@ func (s *BoltStore) SetDefaultEnvironment(id string) error {
 		return fmt.Errorf("%w: environment id cannot be empty", ErrInvalidInput)
 	}
 
-	return s.db.Update(func(tx *bbolt.Tx) error {
+	err := s.db.Update(func(tx *bbolt.Tx) error {
 		b := tx.Bucket(bucketEnvironments)
 		if b == nil {
 			return ErrEnvironmentNotFound
@@ -310,4 +339,8 @@ func (s *BoltStore) SetDefaultEnvironment(id string) error {
 		}
 		return nil
 	})
+	if err == nil {
+		s.invalidateDefaultEnvCache()
+	}
+	return err
 }

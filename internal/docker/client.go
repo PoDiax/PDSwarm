@@ -8,6 +8,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/docker/docker/api/types/system"
+	"github.com/docker/docker/api/types/volume"
 	"github.com/docker/docker/client"
 )
 
@@ -15,6 +17,27 @@ type Service struct {
 	cli        *client.Client
 	stackCache *StackDetailCache
 	cacheOnce  sync.Once
+
+	engineInfoMu sync.RWMutex
+	engineInfo   *EngineInfo
+
+	sysInfoMu     sync.Mutex
+	sysInfoCached *system.Info
+	sysInfoExp    time.Time
+
+	volUsageMu         sync.Mutex
+	volUsageMap        map[string]*volume.UsageData
+	volUsageExp        time.Time
+	volUsageRefreshing bool
+
+	imgUpdateMu       sync.Mutex
+	imgUpdateCache    map[string]imgUpdateCacheEntry
+	imgUpdateInFlight map[string]*imgUpdateCall
+
+	enrichOnce   sync.Once
+	enrichSem    chan struct{}
+	enrichMu     sync.Mutex
+	enrichActive map[string]bool
 }
 
 func NewService(socketPath string) (*Service, error) {

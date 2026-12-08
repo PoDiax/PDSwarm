@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Component, Snippet } from 'svelte';
+  import { shouldHandleSpaClick } from '../navigation';
 
   interface Props {
     title: string;
@@ -14,6 +15,9 @@
       positive?: boolean;
     };
     clickable?: boolean;
+    href?: string;
+    loading?: boolean;
+    fetching?: boolean;
     class?: string;
     onclick?: () => void;
     children?: Snippet;
@@ -29,6 +33,9 @@
     badgeColor,
     trend,
     clickable = false,
+    href,
+    loading = false,
+    fetching = false,
     class: className = '',
     onclick,
     children,
@@ -88,6 +95,12 @@
       onclick();
     }
   }
+
+  function handleLinkClick(event: MouseEvent) {
+    if (!shouldHandleSpaClick(event)) return;
+    event.preventDefault();
+    handleClick();
+  }
 </script>
 
 {#snippet cardContent()}
@@ -105,15 +118,23 @@
 
   <!-- Primary Metric Value -->
   <div class="mt-3 flex items-baseline gap-2.5">
-    <span class="text-3xl font-extrabold text-white tracking-tight font-mono">
-      {value}
-    </span>
-    {#if badge}
-      <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-mono font-medium border {badgeColor || style.badge}">
-        {badge}
+    {#if loading}
+      <div class="h-8 w-20 rounded-lg bg-white/[0.06] animate-pulse"></div>
+      <span class="text-[11px] font-mono text-slate-500 animate-pulse">Fetching...</span>
+    {:else}
+      <span class="text-3xl font-extrabold text-white tracking-tight font-mono">
+        {value}
       </span>
+      {#if badge}
+        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-mono font-medium border {badgeColor || style.badge}">
+          {badge}
+        </span>
+      {/if}
+      {#if fetching}
+        <span class="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse" title="Refreshing..."></span>
+      {/if}
     {/if}
-    {#if trend}
+    {#if trend && !loading}
       <span class="inline-flex items-center gap-1 text-[11px] font-mono font-medium {trend.positive ? 'text-emerald-400' : 'text-rose-400'}">
         <span>{trend.positive ? '↑' : '↓'}</span>
         <span>{trend.label}</span>
@@ -139,7 +160,15 @@
   <div class="absolute bottom-0 left-0 right-0 h-0.5 {style.bottomLine} opacity-50 group-hover:opacity-100 transition-opacity duration-300"></div>
 {/snippet}
 
-{#if onclick || clickable}
+{#if href}
+  <a
+    {href}
+    class="block text-left w-full p-5 rounded-2xl bg-[#12131c] border border-white/[0.08] relative overflow-hidden backdrop-blur-md transition-all duration-200 group {style.borderHover} {style.glow} cursor-pointer hover:-translate-y-0.5 select-none focus:outline-none focus:ring-1 focus:ring-violet-500/50 {className}"
+    onclick={handleLinkClick}
+  >
+    {@render cardContent()}
+  </a>
+{:else if onclick || clickable}
   <button
     type="button"
     class="text-left w-full p-5 rounded-2xl bg-[#12131c] border border-white/[0.08] relative overflow-hidden backdrop-blur-md transition-all duration-200 group {style.borderHover} {style.glow} cursor-pointer hover:-translate-y-0.5 select-none focus:outline-none focus:ring-1 focus:ring-violet-500/50 {className}"

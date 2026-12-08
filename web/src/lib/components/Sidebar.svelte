@@ -10,6 +10,7 @@
     Settings,
     X,
   } from '@lucide/svelte';
+  import { tabToPath, shouldHandleSpaClick } from '../navigation';
 
   interface Props {
     activeTab?: string;
@@ -44,6 +45,15 @@
       onCloseMobile();
     }
   }
+
+  function handleNavClick(event: MouseEvent, id: string) {
+    if (!shouldHandleSpaClick(event)) {
+      if (onCloseMobile) onCloseMobile();
+      return;
+    }
+    event.preventDefault();
+    handleSelect(id);
+  }
 </script>
 
 <aside
@@ -54,23 +64,25 @@
     <div class="h-16 flex items-center justify-between px-5 border-b border-white/[0.08]">
       {#if collapsed}
         <div class="w-full flex justify-center">
-          <button
-            onclick={() => handleSelect('dashboard')}
+          <a
+            href="/"
+            onclick={(e) => handleNavClick(e, 'dashboard')}
             class="flex items-center justify-center p-1 rounded-xl hover:bg-white/[0.04] transition group"
             title="PDSwarm Dashboard"
           >
             <img src="/icon.svg" alt="PD" class="w-9 h-9 rounded-xl shadow-[0_0_15px_rgba(124,58,237,0.3)] group-hover:scale-105 transition-transform" />
-          </button>
+          </a>
         </div>
       {:else}
         <div class="flex items-center gap-3 min-w-0">
-          <button
-            onclick={() => handleSelect('dashboard')}
+          <a
+            href="/"
+            onclick={(e) => handleNavClick(e, 'dashboard')}
             class="flex items-center gap-2.5 text-left group focus:outline-none"
             title="PDSwarm Dashboard"
           >
             <img src="/logo.svg" alt="PDSwarm" class="h-7 w-auto max-w-[145px] object-contain transition-transform group-hover:scale-[1.02]" />
-          </button>
+          </a>
         </div>
       {/if}
 
@@ -91,8 +103,9 @@
       {#each navItems as item}
         {@const Icon = item.icon}
         {@const isActive = activeTab === item.id}
-        <button
-          onclick={() => handleSelect(item.id)}
+        <a
+          href={tabToPath(item.id)}
+          onclick={(e) => handleNavClick(e, item.id)}
           title={collapsed ? item.label : undefined}
           class="group w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-all duration-150 relative text-left {isActive
             ? 'nav-item-active bg-gradient-to-r from-violet-600/20 via-violet-600/10 to-transparent text-white border-l-2 border-violet-500 shadow-[0_0_15px_rgba(124,58,237,0.25)]'
@@ -108,7 +121,7 @@
               <div class="nav-item-dot ml-auto w-1.5 h-1.5 rounded-full bg-violet-400 shadow-[0_0_8px_#8b5cf6]"></div>
             {/if}
           {/if}
-        </button>
+        </a>
       {/each}
     </nav>
   </div>

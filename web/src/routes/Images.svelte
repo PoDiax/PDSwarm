@@ -30,12 +30,14 @@
   } from '@lucide/svelte';
   import { imageApi, containerApi, taskApi } from "../lib/api";
   import { imageUpdateStore } from "../lib/stores/imageUpdates.svelte";
+  import { resourceStore } from "../lib/stores/resources.svelte";
   import { tasksStore } from "../lib/stores/tasks.svelte";
   import type { Image, Container, ImageUpdateStatus } from "../lib/types";
   import PullImageModal from "../lib/components/PullImageModal.svelte";
   import ImageBuildModal from "../lib/components/ImageBuildModal.svelte";
   import RegistriesManager from "../lib/components/RegistriesManager.svelte";
   import UpdateImageModal from "../lib/components/UpdateImageModal.svelte";
+  import ContextMenu, { type ContextMenuItem } from "../lib/components/ContextMenu.svelte";
 
   interface Props {
     onNavigate?: (tab: string) => void;
@@ -44,11 +46,17 @@
   let { onNavigate }: Props = $props();
 
   // State
-  let images = $state<Image[]>([]);
-  let containers = $state<Container[]>([]);
-  let isLoading = $state(true);
+  const images = $derived(resourceStore.images);
+  const containers = $derived(resourceStore.containers);
+  const isLoading = $derived(
+    !resourceStore.loaded.images && resourceStore.fetching.images,
+  );
+  const isFetchingImages = $derived(
+    resourceStore.fetching.images || resourceStore.fetching.containers,
+  );
   let isRefreshing = $state(false);
-  let error = $state<string | null>(null);
+  let localError = $state<string | null>(null);
+  const error = $derived(localError || resourceStore.errors.images);
   let feedback = $state<{
     type: "success" | "error" | "info";
     message: string;
@@ -107,6 +115,70 @@
   // Clipboard feedback
   let copiedId = $state<string | null>(null);
   let refreshTimer: ReturnType<typeof setInterval> | null = null;
+
+  let contextMenu = $state<{
+    open: boolean;
+    x: number;
+    y: number;
+    image: Image | null;
+  }>({ open: false, x: 0, y: 0, image: null });
+
+  function openContextMenu(e: MouseEvent, img: Image) {
+    e.preventDefault();
+    contextMenu = { open: true, x: e.clientX, y: e.clientY, image: img };
+  }
+
+  function closeContextMenu() {
+    if (contextMenu.open) {
+      contextMenu = { ...contextMenu, open: false };
+    }
+  }
+
+  const contextMenuItems = $derived.by<ContextMenuItem[]>(() => {
+    const img = contextMenu.image;
+    if (!img) return [];
+    const repoTags = img.RepoTags && img.RepoTags.length > 0 ? img.RepoTags : ["<none>:<none>"];
+    const primaryTag = parseRepoTag(repoTags[0]);
+    const targetRef = repoTags[0];
+    const isDangling = primaryTag.isDangling;
+    const isUpd = !isDangling && isUpdatingTag(targetRef);
+    const isChecking = !isDangling && imageUpdateStore.isChecking(targetRef);
+    const hasUpdate = !isDangling && imageUpdateStore.hasUpdate(targetRef);
+
+    const items: ContextMenuItem[] = [
+      {
+        label: "Copy Image ID",
+        icon: Copy,
+        onclick: () => copyToClipboard(img.Id, img.Id),
+      },
+    ];
+
+    if (!isDangling) {
+      items.push({
+        label: "Check Update",
+        icon: Sparkles,
+        disabled: isChecking || isUpd,
+        onclick: () => checkUpdateForImage(targetRef),
+      });
+      if (hasUpdate) {
+        items.push({
+          label: "Update Image",
+          icon: CircleArrowUp,
+          disabled: isUpd,
+          onclick: () => openUpdateModal(targetRef, img),
+        });
+      }
+    }
+
+    items.push({ divider: true });
+    items.push({
+      label: "Delete Image",
+      icon: Trash,
+      danger: true,
+      onclick: () => openDeleteModal(img),
+    });
+    return items;
+  });
 
   // Remote Registry Up-to-Date Status
   let isCheckingAllUpdates = $state(false);
@@ -232,43 +304,40 @@
     }, 4500);
   }
 
-  async function fetchImages(silent = false) {
+  async function fetchImages(silent = false, force = true) {
     if (!silent) isRefreshing = true;
-    error = null;
+    localError = null;
 
     try {
-      const [imgs, conts] = await Promise.all([
-        imageApi.list(),
-        containerApi.list(true).catch(() => [] as Container[]),
+      await Promise.all([
+        resourceStore.fetchImages({ force, silent }),
+        resourceStore.fetchContainers({ force, silent }),
       ]);
-      images = imgs || [];
-      containers = conts || [];
-      const existingIds = new Set((imgs || []).map((i) => i.Id));
+      const existingIds = new Set(resourceStore.images.map((i) => i.Id));
       selectedIds = selectedIds.filter((id) => existingIds.has(id));
 
       // Automatically check updates for images in background if needed/due
-      const allTagged = images
+      const allTagged = resourceStore.images
         .flatMap((i) => i.RepoTags || [])
         .filter((t) => t && !t.startsWith("<none>"));
       if (allTagged.length > 0) {
-        imageUpdateStore.checkIfNeeded(allTagged);
+        void imageUpdateStore.checkIfNeeded(allTagged);
       }
     } catch (err: unknown) {
       if (err instanceof Error) {
-        error = err.message;
+        localError = err.message;
       } else {
-        error = "Failed to load Docker images.";
+        localError = "Failed to load Docker images.";
       }
     } finally {
-      isLoading = false;
       isRefreshing = false;
     }
   }
 
   onMount(() => {
-    fetchImages();
+    void fetchImages(true, false);
     refreshTimer = setInterval(() => {
-      fetchImages(true);
+      void fetchImages(true, true);
     }, 10000);
   });
 
@@ -609,8 +678,15 @@
         {/if}
       </button>
 
+      {#if (isFetchingImages && images.length > 0) || imageUpdateStore.isCheckingAny}
+        <span class="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/[0.04] border border-white/[0.08] text-[11px] font-mono text-cyan-400">
+          <LoaderCircle class="w-3 h-3 animate-spin" />
+          <span>{imageUpdateStore.isCheckingAny ? 'Checking updates...' : 'Fetching...'}</span>
+        </span>
+      {/if}
+
       <button
-        onclick={() => fetchImages()}
+        onclick={() => fetchImages(false, true)}
         disabled={isRefreshing}
         class="p-2 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] text-slate-400 hover:text-white border border-white/[0.08] transition disabled:opacity-50"
         title="Refresh image list"
@@ -1053,7 +1129,7 @@
                   {/if}
                 </button>
               </th>
-              <th class="py-3 px-4 font-semibold text-right">Actions</th>
+              <th class="w-0 p-0 border-0" aria-label="Row actions"></th>
             </tr>
           </thead>
           <tbody class="divide-y divide-white/[0.04]">
@@ -1070,6 +1146,7 @@
                 class="hover:bg-white/[0.02] transition-colors group {isSelected
                   ? 'bg-violet-900/15'
                   : ''}"
+                oncontextmenu={(e) => openContextMenu(e, img)}
               >
                 <!-- Checkbox -->
                 <td class="py-3 px-4 w-10 text-center">
@@ -1124,7 +1201,8 @@
                         </div>
                       {:else}
                         <div
-                          class="font-semibold text-white tracking-wide truncate max-w-md"
+                          class="font-semibold text-white tracking-wide truncate max-w-[260px] xl:max-w-[340px]"
+                          title={primaryTag.repo}
                         >
                           {primaryTag.repo}
                         </div>
@@ -1136,10 +1214,11 @@
                             {@const isChecking =
                               imageUpdateStore.isChecking(fullTag)}
                             <span
-                              class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-cyan-500/10 text-cyan-300 border border-cyan-500/20 font-mono text-[10px]"
+                              class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-cyan-500/10 text-cyan-300 border border-cyan-500/20 font-mono text-[10px] max-w-[160px]"
+                              title={parsed.tag}
                             >
-                              <Tag class="w-2.5 h-2.5" />
-                              {parsed.tag}
+                              <Tag class="w-2.5 h-2.5 shrink-0" />
+                              <span class="truncate">{parsed.tag}</span>
                             </span>
 
                             {#if isUpdatingTag(fullTag)}
@@ -1260,9 +1339,10 @@
                   {/if}
                 </td>
 
-                <!-- Actions -->
-                <td class="py-3 px-4 text-right whitespace-nowrap">
-                  <div class="flex items-center justify-end gap-1.5">
+                <!-- Floating Hover Action Dock -->
+                <td class="w-0 p-0 sticky right-0 z-20 align-middle whitespace-nowrap" onclick={(e) => e.stopPropagation()}>
+                  <div class="relative flex items-center justify-end">
+                    <div class="absolute right-3 inline-flex items-center gap-1.5 bg-slate-900/95 backdrop-blur-xl px-1.5 py-1 rounded-xl border border-white/10 shadow-xl transition-opacity duration-150 opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto focus-within:opacity-100 focus-within:pointer-events-auto">
                     {#if !primaryTag.isDangling}
                       {@const targetRef = repoTags[0]}
                       {@const isChecking =
@@ -1311,6 +1391,7 @@
                     >
                       <Trash class="w-3.5 h-3.5" />
                     </button>
+                    </div>
                   </div>
                 </td>
               </tr>
@@ -1651,4 +1732,13 @@
     updateTarget = null;
     isConfirmUpdating = false;
   }}
+/>
+
+<ContextMenu
+  open={contextMenu.open}
+  x={contextMenu.x}
+  y={contextMenu.y}
+  title={contextMenu.image?.RepoTags?.[0] || contextMenu.image?.Id.slice(0, 12)}
+  items={contextMenuItems}
+  onClose={closeContextMenu}
 />

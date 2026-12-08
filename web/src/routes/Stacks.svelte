@@ -29,11 +29,15 @@
     Sparkles,
     CircleArrowUp,
     Folder,
+    ExternalLink,
   } from '@lucide/svelte';
   import AdoptStackModal from "../lib/components/AdoptStackModal.svelte";
   import ViewportGate from "../lib/components/ViewportGate.svelte";
-  import { stackApi, containerApi } from "../lib/api";
+  import ContextMenu, { type ContextMenuItem } from "../lib/components/ContextMenu.svelte";
+  import { stackPath, containerPath } from "../lib/navigation";
+  import { stackApi } from "../lib/api";
   import { imageUpdateStore } from "../lib/stores/imageUpdates.svelte";
+  import { resourceStore } from "../lib/stores/resources.svelte";
   import { tasksStore } from "../lib/stores/tasks.svelte";
   import type { Stack, Container } from "../lib/types";
   import {
@@ -53,11 +57,17 @@
     $props();
 
   // State
-  let stacks = $state<Stack[]>([]);
-  let containers = $state<Container[]>([]);
-  let isLoading = $state(true);
+  const stacks = $derived(resourceStore.stacks);
+  const containers = $derived(resourceStore.containers);
+  const isLoading = $derived(
+    !resourceStore.loaded.stacks && resourceStore.fetching.stacks,
+  );
+  const isFetchingStacks = $derived(
+    resourceStore.fetching.stacks || resourceStore.fetching.containers,
+  );
   let isRefreshing = $state(false);
-  let error = $state<string | null>(null);
+  let localError = $state<string | null>(null);
+  const error = $derived(localError || resourceStore.errors.stacks);
   let feedback = $state<{ type: "success" | "error"; message: string } | null>(
     null,
   );
@@ -112,6 +122,124 @@
 
   // Auto-refresh timer
   let refreshTimer: ReturnType<typeof setInterval> | null = null;
+
+  type StackWithDerived = (typeof filteredStacks)[number];
+
+  let contextMenu = $state<{
+    open: boolean;
+    x: number;
+    y: number;
+    title: string;
+    stack: StackWithDerived | null;
+    container: Container | null;
+  }>({ open: false, x: 0, y: 0, title: "", stack: null, container: null });
+
+  function openStackContextMenu(e: MouseEvent, stack: StackWithDerived) {
+    e.preventDefault();
+    contextMenu = {
+      open: true,
+      x: e.clientX,
+      y: e.clientY,
+      title: stack.name,
+      stack,
+      container: null,
+    };
+  }
+
+  function openContainerContextMenu(e: MouseEvent, c: Container) {
+    e.preventDefault();
+    e.stopPropagation();
+    const name = c.Names && c.Names[0] ? c.Names[0].replace(/^\//, "") : c.Id.slice(0, 12);
+    contextMenu = {
+      open: true,
+      x: e.clientX,
+      y: e.clientY,
+      title: name,
+      stack: null,
+      container: c,
+    };
+  }
+
+  function closeContextMenu() {
+    if (contextMenu.open) {
+      contextMenu = { ...contextMenu, open: false };
+    }
+  }
+
+  const contextMenuItems = $derived.by<ContextMenuItem[]>(() => {
+    if (contextMenu.container) {
+      const c = contextMenu.container;
+      const items: ContextMenuItem[] = [];
+      if (onSelectContainer) {
+        items.push({
+          label: "Inspect Container",
+          icon: Box,
+          onclick: () => onSelectContainer(c.Id),
+        });
+      }
+      items.push({
+        label: "Open in New Tab",
+        icon: ExternalLink,
+        href: containerPath(c.Id),
+        target: "_blank",
+      });
+      return items;
+    }
+
+    const s = contextMenu.stack;
+    if (!s) return [];
+    const isBusy = Boolean(actionBusy[s.name]);
+    const items: ContextMenuItem[] = [];
+
+    if (onEditStack) {
+      items.push({
+        label: "Edit in Studio",
+        icon: PenLine,
+        onclick: () => onEditStack(s.name),
+      });
+    }
+    items.push({
+      label: "Open in New Tab",
+      icon: ExternalLink,
+      href: stackPath(s.name),
+      target: "_blank",
+    });
+    items.push({
+      label: expandedStacks[s.name] ? "Collapse Details" : "Expand Details",
+      icon: ChevronDown,
+      onclick: () => toggleExpand(s.name),
+    });
+    items.push({ divider: true });
+    items.push({
+      label: s.effectiveStatus === "running" ? "Redeploy" : "Deploy",
+      icon: s.effectiveStatus === "running" ? RotateCw : Play,
+      disabled: isBusy,
+      onclick: () => handleRedeploy(s),
+    });
+    if (s.effectiveStatus === "running" || s.effectiveStatus === "partial") {
+      items.push({
+        label: "Stop",
+        icon: Square,
+        disabled: isBusy,
+        onclick: () => handleStop(s),
+      });
+    }
+    items.push({
+      label: "Down",
+      icon: ArrowDownToLine,
+      disabled: isBusy,
+      onclick: () => promptDown(s),
+    });
+    items.push({ divider: true });
+    items.push({
+      label: "Delete Stack",
+      icon: Trash,
+      danger: true,
+      disabled: isBusy,
+      onclick: () => promptDelete(s),
+    });
+    return items;
+  });
   let copiedYamlStack = $state<string | null>(null);
 
   // Helper to parse service names from Compose YAML
@@ -146,33 +274,30 @@
   }
 
   // Load stacks and containers
-  async function loadData(silent = false) {
+  async function loadData(silent = false, force = true) {
     if (!silent) isRefreshing = true;
-    error = null;
+    localError = null;
 
     try {
-      const [stacksData, containersData] = await Promise.all([
-        stackApi.list(),
-        containerApi.list(true).catch(() => [] as Container[]),
+      await Promise.all([
+        resourceStore.fetchStacks({ force, silent }),
+        resourceStore.fetchContainers({ force, silent }),
       ]);
-      stacks = stacksData || [];
-      containers = containersData || [];
     } catch (err: unknown) {
       if (err instanceof Error) {
-        error = err.message;
+        localError = err.message;
       } else {
-        error = "Failed to load Compose stacks from daemon.";
+        localError = "Failed to load Compose stacks from daemon.";
       }
     } finally {
-      isLoading = false;
       isRefreshing = false;
     }
   }
 
   onMount(() => {
-    loadData();
+    void loadData(true, false);
     refreshTimer = setInterval(() => {
-      loadData(true);
+      void loadData(true, true);
     }, 10000);
   });
 
@@ -413,7 +538,7 @@
         try {
           const full = await stackApi.get(name);
           if (full && full.compose_yaml) {
-            stacks = stacks.map((s) =>
+            resourceStore.stacks = resourceStore.stacks.map((s) =>
               s.name === name
                 ? {
                     ...s,
@@ -660,8 +785,15 @@
 
     <!-- Action Buttons -->
     <div class="flex items-center gap-2.5">
+      {#if (isFetchingStacks && stacks.length > 0) || imageUpdateStore.isCheckingAny}
+        <span class="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/[0.04] border border-white/[0.08] text-[11px] font-mono text-cyan-400">
+          <LoaderCircle class="w-3 h-3 animate-spin" />
+          <span>{imageUpdateStore.isCheckingAny ? 'Checking updates...' : 'Fetching...'}</span>
+        </span>
+      {/if}
+
       <button
-        onclick={() => loadData(false)}
+        onclick={() => loadData(false, true)}
         disabled={isRefreshing}
         class="p-2.5 rounded-xl bg-[#12131c] hover:bg-[#181a26] text-slate-300 hover:text-white border border-white/[0.08] transition shadow-sm disabled:opacity-50"
         title="Refresh stacks"
@@ -986,7 +1118,9 @@
           >
           <!-- Main Stack Row Header -->
           <div
+            role="group"
             class="p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4"
+            oncontextmenu={(e) => openStackContextMenu(e, stack)}
           >
             <!-- Left: Toggle & Stack Identity -->
             <div class="flex items-center gap-3.5 min-w-[260px] flex-1">
@@ -1342,7 +1476,7 @@
                           <th class="px-3.5 py-2">Image</th>
                           <th class="px-3.5 py-2">Status</th>
                           <th class="px-3.5 py-2">Ports</th>
-                          <th class="px-3.5 py-2 text-right">Actions</th>
+                          <th class="w-0 p-0 border-0" aria-label="Row actions"></th>
                         </tr>
                       </thead>
                       <tbody
@@ -1355,18 +1489,21 @@
                           {@const isRunning =
                             typeof c.State === "string" &&
                             c.State.toLowerCase() === "running"}
-                          <tr class="hover:bg-white/[0.02] transition">
+                          <tr
+                            class="hover:bg-white/[0.02] transition group"
+                            oncontextmenu={(e) => openContainerContextMenu(e, c)}
+                          >
                             <td
                               class="px-3.5 py-2.5 text-cyan-300 font-semibold"
                               >{serviceLabel}</td
                             >
-                            <td class="px-3.5 py-2.5 text-white">
+                            <td class="px-3.5 py-2.5 text-white max-w-[180px] truncate" title={c.Names && c.Names[0] ? c.Names[0].replace(/^\//, "") : c.Id}>
                               {c.Names && c.Names[0]
                                 ? c.Names[0].replace(/^\//, "")
                                 : c.Id.slice(0, 12)}
                             </td>
-                            <td class="px-3.5 py-2.5 text-slate-400">
-                              <span class="truncate block max-w-[200px]"
+                            <td class="px-3.5 py-2.5 text-slate-400 max-w-[220px]">
+                              <span class="truncate block max-w-[200px]" title={c.Image}
                                 >{c.Image}</span
                               >
                               {#if c.Image && imageUpdateStore.hasUpdate(c.Image)}
@@ -1421,14 +1558,18 @@
                                 <span class="text-slate-600">&mdash;</span>
                               {/if}
                             </td>
-                            <td class="px-3.5 py-2.5 text-right">
+                            <td class="w-0 p-0 sticky right-0 z-20 align-middle whitespace-nowrap" onclick={(e) => e.stopPropagation()}>
                               {#if onSelectContainer}
-                                <button
-                                  onclick={() => onSelectContainer(c.Id)}
-                                  class="px-2 py-1 rounded-lg bg-white/[0.05] hover:bg-violet-600/30 text-slate-300 hover:text-violet-300 transition text-[10px]"
-                                >
-                                  Inspect
-                                </button>
+                                <div class="relative flex items-center justify-end">
+                                  <div class="absolute right-3 inline-flex items-center gap-1 bg-slate-900/95 backdrop-blur-xl px-1.5 py-1 rounded-xl border border-white/10 shadow-xl transition-opacity duration-150 opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto focus-within:opacity-100 focus-within:pointer-events-auto">
+                                    <button
+                                      onclick={() => onSelectContainer(c.Id)}
+                                      class="px-2.5 py-1 rounded-lg bg-white/[0.06] hover:bg-violet-600/30 text-slate-200 hover:text-violet-300 transition text-[10px] cursor-pointer"
+                                    >
+                                      Inspect
+                                    </button>
+                                  </div>
+                                </div>
                               {/if}
                             </td>
                           </tr>
@@ -1883,5 +2024,14 @@
       adoptModalStack = null;
     }}
     onAdopted={handleAdopted}
+  />
+
+  <ContextMenu
+    open={contextMenu.open}
+    x={contextMenu.x}
+    y={contextMenu.y}
+    title={contextMenu.title}
+    items={contextMenuItems}
+    onClose={closeContextMenu}
   />
 </div>

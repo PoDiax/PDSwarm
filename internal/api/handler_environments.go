@@ -61,6 +61,54 @@ func generateEnvID() string {
 	return "env-" + hex.EncodeToString(b)
 }
 
+const envProbeCacheTTL = 10 * time.Second
+
+type envProbeCacheKey struct {
+	reg *docker.DockerServiceRegistry
+	id  string
+}
+
+type envProbeCacheEntry struct {
+	resp      EnvironmentResponse
+	expiresAt time.Time
+}
+
+var (
+	envProbeMu    sync.RWMutex
+	envProbeCache = make(map[envProbeCacheKey]envProbeCacheEntry)
+)
+
+func invalidateEnvProbeCache(reg *docker.DockerServiceRegistry, envID string) {
+	envProbeMu.Lock()
+	delete(envProbeCache, envProbeCacheKey{reg: reg, id: envID})
+	envProbeMu.Unlock()
+}
+
+func probeEnvironmentCached(ctx context.Context, env *store.Environment, reg *docker.DockerServiceRegistry) EnvironmentResponse {
+	if reg != nil && env != nil {
+		key := envProbeCacheKey{reg: reg, id: env.ID}
+		envProbeMu.RLock()
+		entry, ok := envProbeCache[key]
+		envProbeMu.RUnlock()
+		if ok && time.Now().Before(entry.expiresAt) &&
+			entry.resp.URL == env.URL && entry.resp.Type == env.Type &&
+			entry.resp.Name == env.Name && entry.resp.IsDefault == env.IsDefault {
+			return entry.resp
+		}
+	}
+
+	resp := probeEnvironment(ctx, env, reg)
+	if reg != nil && env != nil {
+		envProbeMu.Lock()
+		envProbeCache[envProbeCacheKey{reg: reg, id: env.ID}] = envProbeCacheEntry{
+			resp:      resp,
+			expiresAt: time.Now().Add(envProbeCacheTTL),
+		}
+		envProbeMu.Unlock()
+	}
+	return resp
+}
+
 func probeEnvironment(ctx context.Context, env *store.Environment, reg *docker.DockerServiceRegistry) EnvironmentResponse {
 	resp := EnvironmentResponse{
 		ID:              env.ID,
@@ -81,7 +129,7 @@ func probeEnvironment(ctx context.Context, env *store.Environment, reg *docker.D
 		return resp
 	}
 
-	checkCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 
 	svc, err := reg.Get(env.ID)
@@ -130,7 +178,7 @@ func HandleListEnvironments(st store.Store, reg *docker.DockerServiceRegistry) h
 		for i, env := range envs {
 			go func(idx int, e *store.Environment) {
 				defer wg.Done()
-				results[idx] = probeEnvironment(r.Context(), e, reg)
+				results[idx] = probeEnvironmentCached(r.Context(), e, reg)
 			}(i, env)
 		}
 		wg.Wait()
@@ -350,6 +398,7 @@ func HandleUpdateEnvironment(st store.Store, reg *docker.DockerServiceRegistry) 
 			reg.Remove(existing.ID)
 			_, _ = reg.Register(existing)
 		}
+		invalidateEnvProbeCache(reg, existing.ID)
 
 		resp := probeEnvironment(r.Context(), existing, reg)
 		respondJSON(w, http.StatusOK, resp)
@@ -402,6 +451,7 @@ func HandleDeleteEnvironment(st store.Store, reg *docker.DockerServiceRegistry) 
 		if reg != nil {
 			reg.Remove(id)
 		}
+		invalidateEnvProbeCache(reg, id)
 
 		respondJSON(w, http.StatusOK, map[string]string{"message": "environment deleted"})
 	}
@@ -439,6 +489,7 @@ func HandlePingEnvironment(st store.Store, reg *docker.DockerServiceRegistry) ht
 			})
 			return
 		}
+		invalidateEnvProbeCache(reg, env.ID)
 
 		start := time.Now()
 		pingCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)

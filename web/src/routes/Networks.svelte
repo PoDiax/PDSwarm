@@ -23,9 +23,11 @@
     ChevronUp,
     Info,
   } from '@lucide/svelte';
-  import { networkApi, containerApi } from "../lib/api";
+  import { networkApi } from "../lib/api";
+  import { resourceStore } from "../lib/stores/resources.svelte";
   import type { Network, Container } from "../lib/types";
   import CreateNetworkModal from "../lib/components/CreateNetworkModal.svelte";
+  import ContextMenu, { type ContextMenuItem } from "../lib/components/ContextMenu.svelte";
 
   interface Props {
     onNavigate?: (tab: string) => void;
@@ -35,11 +37,17 @@
   let { onNavigate, onSelectContainer }: Props = $props();
 
   // State
-  let networks = $state<Network[]>([]);
-  let containers = $state<Container[]>([]);
-  let isLoading = $state(true);
+  const networks = $derived(resourceStore.networks);
+  const containers = $derived(resourceStore.containers);
+  const isLoading = $derived(
+    !resourceStore.loaded.networks && resourceStore.fetching.networks,
+  );
+  const isFetchingNetworks = $derived(
+    resourceStore.fetching.networks || resourceStore.fetching.containers,
+  );
   let isRefreshing = $state(false);
-  let error = $state<string | null>(null);
+  let localError = $state<string | null>(null);
+  const error = $derived(localError || resourceStore.errors.networks);
   let feedback = $state<{ type: "success" | "error"; message: string } | null>(
     null,
   );
@@ -63,6 +71,54 @@
   let copiedId = $state<string | null>(null);
   let refreshTimer: ReturnType<typeof setInterval> | null = null;
 
+  let contextMenu = $state<{
+    open: boolean;
+    x: number;
+    y: number;
+    network: Network | null;
+  }>({ open: false, x: 0, y: 0, network: null });
+
+  function openContextMenu(e: MouseEvent, net: Network) {
+    e.preventDefault();
+    contextMenu = { open: true, x: e.clientX, y: e.clientY, network: net };
+  }
+
+  function closeContextMenu() {
+    if (contextMenu.open) {
+      contextMenu = { ...contextMenu, open: false };
+    }
+  }
+
+  const contextMenuItems = $derived.by<ContextMenuItem[]>(() => {
+    const net = contextMenu.network;
+    if (!net) return [];
+    const isSystem = isSystemNetwork(net);
+    const attached = getAttachedContainers(net);
+    const items: ContextMenuItem[] = [
+      {
+        label: "Copy Network ID",
+        icon: Copy,
+        onclick: () => copyToClipboard(net.Id, `net-id-${net.Id}`),
+      },
+    ];
+    if (attached.length > 0) {
+      items.push({
+        label: expandedNetworks[net.Id] ? "Hide Attached Containers" : `Show Attached (${attached.length})`,
+        icon: Box,
+        onclick: () => toggleExpand(net.Id),
+      });
+    }
+    items.push({ divider: true });
+    items.push({
+      label: "Delete Network",
+      icon: Trash,
+      danger: true,
+      disabled: isSystem,
+      onclick: () => openDeleteModal(net),
+    });
+    return items;
+  });
+
   const systemNetworkNames = new Set(["bridge", "host", "none"]);
 
   function showFeedback(type: "success" | "error", message: string) {
@@ -74,33 +130,30 @@
     }, 4500);
   }
 
-  async function fetchNetworks(silent = false) {
+  async function fetchNetworks(silent = false, force = true) {
     if (!silent) isRefreshing = true;
-    error = null;
+    localError = null;
 
     try {
-      const [nets, conts] = await Promise.all([
-        networkApi.list(),
-        containerApi.list(true).catch(() => [] as Container[]),
+      await Promise.all([
+        resourceStore.fetchNetworks({ force, silent }),
+        resourceStore.fetchContainers({ force, silent }),
       ]);
-      networks = nets || [];
-      containers = conts || [];
     } catch (err: unknown) {
       if (err instanceof Error) {
-        error = err.message;
+        localError = err.message;
       } else {
-        error = "Failed to load Docker networks.";
+        localError = "Failed to load Docker networks.";
       }
     } finally {
-      isLoading = false;
       isRefreshing = false;
     }
   }
 
   onMount(() => {
-    fetchNetworks();
+    void fetchNetworks(true, false);
     refreshTimer = setInterval(() => {
-      fetchNetworks(true);
+      void fetchNetworks(true, true);
     }, 10000);
   });
 
@@ -320,8 +373,15 @@
         <span>Prune Unused</span>
       </button>
 
+      {#if isFetchingNetworks && networks.length > 0}
+        <span class="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/[0.04] border border-white/[0.08] text-[11px] font-mono text-cyan-400">
+          <LoaderCircle class="w-3 h-3 animate-spin" />
+          <span>Fetching...</span>
+        </span>
+      {/if}
+
       <button
-        onclick={() => fetchNetworks()}
+        onclick={() => fetchNetworks(false, true)}
         disabled={isRefreshing}
         class="p-2 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] text-slate-400 hover:text-white border border-white/[0.08] transition disabled:opacity-50"
         title="Refresh network list"
@@ -546,7 +606,7 @@
               <th class="py-3 px-4 font-semibold">Subnet / Gateway</th>
               <th class="py-3 px-4 font-semibold">Scope</th>
               <th class="py-3 px-4 font-semibold">Attached</th>
-              <th class="py-3 px-4 font-semibold text-right">Actions</th>
+              <th class="w-0 p-0 border-0" aria-label="Row actions"></th>
             </tr>
           </thead>
           <tbody class="divide-y divide-white/[0.04]">
@@ -556,7 +616,10 @@
               {@const ipam = getSubnetInfo(net)}
               {@const attached = getAttachedContainers(net)}
               {@const isExpanded = !!expandedNetworks[net.Id]}
-              <tr class="hover:bg-white/[0.02] transition-colors group">
+              <tr
+                class="hover:bg-white/[0.02] transition-colors group"
+                oncontextmenu={(e) => openContextMenu(e, net)}
+              >
                 <!-- Name -->
                 <td class="py-3 px-4">
                   <div class="flex items-center gap-2.5">
@@ -569,7 +632,7 @@
                       <div
                         class="flex items-center gap-2 font-mono font-semibold text-white tracking-wide"
                       >
-                        <span class="truncate">{net.Name}</span>
+                        <span class="truncate max-w-[240px]" title={net.Name}>{net.Name}</span>
                         {#if isSystem}
                           <span
                             class="px-1.5 py-0.2 rounded bg-cyan-500/10 text-cyan-300 border border-cyan-500/20 text-[10px] font-mono"
@@ -673,8 +736,10 @@
                   {/if}
                 </td>
 
-                <!-- Actions -->
-                <td class="py-3 px-4 text-right whitespace-nowrap">
+                <!-- Floating Hover Action Dock -->
+                <td class="w-0 p-0 sticky right-0 z-20 align-middle whitespace-nowrap" onclick={(e) => e.stopPropagation()}>
+                  <div class="relative flex items-center justify-end">
+                    <div class="absolute right-3 inline-flex items-center gap-1 bg-slate-900/95 backdrop-blur-xl px-1.5 py-1 rounded-xl border border-white/10 shadow-xl transition-opacity duration-150 opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto focus-within:opacity-100 focus-within:pointer-events-auto">
                   {#if isSystem}
                     <span
                       class="p-1.5 rounded-lg text-slate-600 cursor-not-allowed inline-block"
@@ -692,6 +757,8 @@
                       <Trash class="w-3.5 h-3.5" />
                     </button>
                   {/if}
+                    </div>
+                  </div>
                 </td>
               </tr>
 
@@ -848,6 +915,15 @@
   </div>
 {/if}
 
+<ContextMenu
+  open={contextMenu.open}
+  x={contextMenu.x}
+  y={contextMenu.y}
+  title={contextMenu.network?.Name}
+  items={contextMenuItems}
+  onClose={closeContextMenu}
+/>
+
 <!-- Prune Networks Modal -->
 {#if isPruneModalOpen}
   <div
@@ -925,3 +1001,12 @@
     </div>
   </div>
 {/if}
+
+<ContextMenu
+  open={contextMenu.open}
+  x={contextMenu.x}
+  y={contextMenu.y}
+  title={contextMenu.network?.Name}
+  items={contextMenuItems}
+  onClose={closeContextMenu}
+/>

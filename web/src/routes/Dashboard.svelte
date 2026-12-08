@@ -1,6 +1,7 @@
 <script lang="ts">
   import {
-    onMount } from "svelte";
+    onMount,
+    onDestroy } from "svelte";
   import {
     Activity,
     Box,
@@ -32,23 +33,9 @@
   import MetricCard from "../lib/components/MetricCard.svelte";
   import Gauge from "../lib/components/Gauge.svelte";
   import ActiveTasksCard from "../lib/components/ActiveTasksCard.svelte";
-  import {
-    systemApi,
-    containerApi,
-    imageApi,
-    volumeApi,
-    networkApi,
-    stackApi,
-  } from "../lib/api";
   import { deploymentStore } from "../lib/stores/deployments.svelte";
-  import type {
-    SystemInfo,
-    Container,
-    Image,
-    Volume,
-    Network as DockerNetwork,
-    Stack,
-  } from "../lib/types";
+  import { resourceStore } from "../lib/stores/resources.svelte";
+  import { tabToPath, shouldHandleSpaClick } from "../lib/navigation";
 
   interface Props {
     onNavigate?: (tab: string) => void;
@@ -56,17 +43,39 @@
 
   let { onNavigate }: Props = $props();
 
-  let isLoading = $state(true);
   let isRefreshing = $state(false);
-  let error = $state<string | null>(null);
   let lastUpdated = $state<Date | null>(null);
+  let refreshTimer: ReturnType<typeof setInterval> | null = null;
 
-  let systemInfo = $state<SystemInfo | null>(null);
-  let containers = $state<Container[]>([]);
-  let images = $state<Image[]>([]);
-  let volumes = $state<Volume[]>([]);
-  let networks = $state<DockerNetwork[]>([]);
-  let stacks = $state<Stack[]>([]);
+  const systemInfo = $derived(resourceStore.systemInfo);
+  const containers = $derived(resourceStore.containers);
+  const images = $derived(resourceStore.images);
+  const volumes = $derived(resourceStore.volumes);
+  const networks = $derived(resourceStore.networks);
+  const stacks = $derived(resourceStore.stacks);
+
+  const sysLoaded = $derived(resourceStore.loaded.systemInfo);
+  const sysFetching = $derived(resourceStore.fetching.systemInfo);
+  const containersLoaded = $derived(resourceStore.loaded.containers);
+  const containersFetching = $derived(resourceStore.fetching.containers);
+  const imagesLoaded = $derived(resourceStore.loaded.images);
+  const imagesFetching = $derived(resourceStore.fetching.images);
+  const volumesLoaded = $derived(resourceStore.loaded.volumes);
+  const volumesFetching = $derived(resourceStore.fetching.volumes);
+  const networksLoaded = $derived(resourceStore.loaded.networks);
+  const networksFetching = $derived(resourceStore.fetching.networks);
+  const stacksLoaded = $derived(resourceStore.loaded.stacks);
+  const stacksFetching = $derived(resourceStore.fetching.stacks);
+
+  const error = $derived(
+    resourceStore.errors.systemInfo ||
+      resourceStore.errors.containers ||
+      resourceStore.errors.images ||
+      resourceStore.errors.volumes ||
+      resourceStore.errors.networks ||
+      resourceStore.errors.stacks ||
+      null,
+  );
 
   function formatBytes(bytes: number | undefined): string {
     if (!bytes || isNaN(bytes) || bytes === 0) return "0 B";
@@ -76,55 +85,28 @@
     return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + " " + sizes[i];
   }
 
-  async function fetchDashboardData(silent = false) {
-    if (!silent) isRefreshing = true;
-    error = null;
-
+  async function fetchDashboardData(force = false, silent = false) {
+    if (force && !silent) isRefreshing = true;
     try {
-      const [infoRes, contRes, imgRes, volRes, netRes, stackRes] =
-        await Promise.allSettled([
-          systemApi.getInfo(),
-          containerApi.list(true),
-          imageApi.list(),
-          volumeApi.list(),
-          networkApi.list(),
-          stackApi.list(),
-        ]);
-
-      if (infoRes.status === "fulfilled") {
-        systemInfo = infoRes.value;
-      }
-      if (contRes.status === "fulfilled") {
-        containers = contRes.value || [];
-      }
-      if (imgRes.status === "fulfilled") {
-        images = imgRes.value || [];
-      }
-      if (volRes.status === "fulfilled") {
-        volumes = volRes.value?.Volumes || [];
-      }
-      if (netRes.status === "fulfilled") {
-        networks = netRes.value || [];
-      }
-      if (stackRes.status === "fulfilled") {
-        stacks = stackRes.value || [];
-      }
-
+      await resourceStore.fetchDashboard({ force, silent });
       lastUpdated = new Date();
-    } catch (err: unknown) {
-      if (err instanceof Error) {
-        error = err.message;
-      } else {
-        error = "Failed to load telemetry data from host.";
-      }
     } finally {
-      isLoading = false;
-      isRefreshing = false;
+      if (!silent) isRefreshing = false;
     }
   }
 
   onMount(() => {
-    fetchDashboardData();
+    void fetchDashboardData(false, true);
+    refreshTimer = setInterval(() => {
+      void fetchDashboardData(true, true);
+    }, 10000);
+  });
+
+  onDestroy(() => {
+    if (refreshTimer) {
+      clearInterval(refreshTimer);
+      refreshTimer = null;
+    }
   });
 
   // Derived telemetry metrics
@@ -276,6 +258,12 @@
     }
   }
 
+  function handleNavLink(event: MouseEvent, tab: string) {
+    if (!shouldHandleSpaClick(event)) return;
+    event.preventDefault();
+    navigateTo(tab);
+  }
+
   let expandedLogs = $state<Record<string, boolean>>({});
 
   function toggleTaskLogs(id: string) {
@@ -301,13 +289,20 @@
       <div
         class="flex flex-wrap items-center gap-x-3 gap-y-1 mt-2 text-xs text-slate-400 font-mono"
       >
-        <span class="text-slate-200 font-semibold">{dockerVersion}</span>
-        <span class="text-slate-600">•</span>
-        <span>{osName}</span>
-        <span class="text-slate-600">•</span>
-        <span>Kernel {kernelVersion}</span>
-        <span class="text-slate-600">•</span>
-        <span>{arch}</span>
+        {#if !sysLoaded && sysFetching}
+          <span class="inline-flex items-center gap-1.5 text-cyan-400/80 animate-pulse">
+            <LoaderCircle class="w-3 h-3 animate-spin" />
+            <span>Fetching host telemetry...</span>
+          </span>
+        {:else}
+          <span class="text-slate-200 font-semibold">{dockerVersion}</span>
+          <span class="text-slate-600">•</span>
+          <span>{osName}</span>
+          <span class="text-slate-600">•</span>
+          <span>Kernel {kernelVersion}</span>
+          <span class="text-slate-600">•</span>
+          <span>{arch}</span>
+        {/if}
       </div>
     </div>
 
@@ -315,7 +310,7 @@
     <div class="flex flex-wrap items-center gap-2.5">
       <button
         type="button"
-        onclick={() => fetchDashboardData()}
+        onclick={() => fetchDashboardData(true)}
         disabled={isRefreshing}
         class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#181a26] hover:bg-[#202334] border border-white/10 text-xs font-medium text-slate-200 hover:text-white transition disabled:opacity-50"
         title="Refresh Telemetry"
@@ -326,41 +321,41 @@
         <span>{isRefreshing ? "Syncing..." : "Refresh"}</span>
       </button>
 
-      <button
-        type="button"
-        onclick={() => navigateTo("stacks")}
+      <a
+        href={tabToPath("stacks")}
+        onclick={(e) => handleNavLink(e, "stacks")}
         class="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-[#181a26] hover:bg-[#202334] border border-violet-500/30 text-xs font-medium text-violet-300 hover:text-violet-200 shadow-[0_0_12px_rgba(124,58,237,0.2)] transition"
       >
         <Layers class="w-3.5 h-3.5 text-violet-400" />
         <span>Deploy Stack</span>
-      </button>
+      </a>
 
-      <button
-        type="button"
-        onclick={() => navigateTo("templates")}
+      <a
+        href={tabToPath("templates")}
+        onclick={(e) => handleNavLink(e, "templates")}
         class="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-[#181a26] hover:bg-[#202334] border border-emerald-500/30 text-xs font-medium text-emerald-300 hover:text-emerald-200 shadow-[0_0_12px_rgba(16,185,129,0.2)] transition cursor-pointer"
       >
         <Boxes class="w-3.5 h-3.5 text-emerald-400" />
         <span>App Store</span>
-      </button>
+      </a>
 
-      <button
-        type="button"
-        onclick={() => navigateTo("containers")}
+      <a
+        href={tabToPath("containers")}
+        onclick={(e) => handleNavLink(e, "containers")}
         class="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold shadow-[0_0_15px_rgba(124,58,237,0.4)] transition"
       >
         <Plus class="w-3.5 h-3.5" />
         <span>Launch Container</span>
-      </button>
+      </a>
 
-      <button
-        type="button"
-        onclick={() => navigateTo("images")}
+      <a
+        href={tabToPath("images")}
+        onclick={(e) => handleNavLink(e, "images")}
         class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#181a26] hover:bg-[#202334] border border-cyan-500/30 text-xs font-medium text-cyan-300 hover:text-cyan-200 shadow-[0_0_12px_rgba(6,182,212,0.2)] transition"
       >
         <Download class="w-3.5 h-3.5 text-cyan-400" />
         <span>Pull Image</span>
-      </button>
+      </a>
     </div>
   </div>
 
@@ -374,7 +369,7 @@
       </div>
       <button
         type="button"
-        onclick={() => fetchDashboardData()}
+        onclick={() => fetchDashboardData(true)}
         class="underline font-semibold hover:text-white"
       >
         Retry
@@ -645,10 +640,16 @@
               CPU Telemetry
             </h2>
             <p class="text-xs text-slate-400 font-mono">
-              {cpuCount} Logical Cores Available
+              {sysLoaded ? `${cpuCount} Logical Cores Available` : 'Fetching CPU cores...'}
             </p>
           </div>
         </div>
+        {#if sysFetching && sysLoaded}
+          <span class="text-[10px] font-mono text-cyan-400/80 flex items-center gap-1">
+            <LoaderCircle class="w-3 h-3 animate-spin" />
+            <span>Syncing...</span>
+          </span>
+        {/if}
       </div>
 
       <div
@@ -657,7 +658,8 @@
         <Gauge
           value={cpuUtilization}
           label="CPU Load"
-          sublabel="{cpuCount} Cores Active"
+          sublabel={sysLoaded ? `${cpuCount} Cores Active` : 'Fetching...'}
+          loading={!sysLoaded}
           color="cyan"
           unit="%"
           size={180}
@@ -668,14 +670,14 @@
             class="p-2.5 rounded-xl bg-[#0a0b10] border border-white/5 flex items-center justify-between"
           >
             <span class="text-slate-400">Architecture</span>
-            <span class="text-slate-200 font-semibold">{arch}</span>
+            <span class="text-slate-200 font-semibold">{sysLoaded ? arch : '—'}</span>
           </div>
           <div
             class="p-2.5 rounded-xl bg-[#0a0b10] border border-white/5 flex items-center justify-between"
           >
             <span class="text-slate-400">Containers Active</span>
             <span class="text-cyan-400 font-semibold"
-              >{runningContainers} Running</span
+              >{containersLoaded || sysLoaded ? `${runningContainers} Running` : '—'}</span
             >
           </div>
           <div
@@ -710,10 +712,16 @@
               Memory Telemetry
             </h2>
             <p class="text-xs text-slate-400 font-mono">
-              Installed Capacity: {formatBytes(memTotal)}
+              {sysLoaded ? `Installed Capacity: ${formatBytes(memTotal)}` : 'Fetching memory info...'}
             </p>
           </div>
         </div>
+        {#if sysFetching && sysLoaded}
+          <span class="text-[10px] font-mono text-violet-400/80 flex items-center gap-1">
+            <LoaderCircle class="w-3 h-3 animate-spin" />
+            <span>Syncing...</span>
+          </span>
+        {/if}
       </div>
 
       <div
@@ -722,7 +730,8 @@
         <Gauge
           value={ramUtilization}
           label="RAM Utilization"
-          sublabel="{formatBytes(usedMemBytes)} Used"
+          sublabel={sysLoaded ? `${formatBytes(usedMemBytes)} Used` : 'Fetching...'}
+          loading={!sysLoaded}
           color="violet"
           unit="%"
           size={180}
@@ -734,7 +743,7 @@
           >
             <span class="text-slate-400">Total Installed</span>
             <span class="text-slate-200 font-semibold"
-              >{formatBytes(memTotal)}</span
+              >{sysLoaded ? formatBytes(memTotal) : '—'}</span
             >
           </div>
           <div
@@ -742,7 +751,7 @@
           >
             <span class="text-slate-400">Used Memory</span>
             <span class="text-violet-400 font-semibold"
-              >{formatBytes(usedMemBytes)}</span
+              >{sysLoaded ? formatBytes(usedMemBytes) : '—'}</span
             >
           </div>
           <div
@@ -773,9 +782,12 @@
       title="Containers"
       value="{runningContainers} / {totalContainers}"
       subtitle="{stoppedContainers} stopped, {pausedContainers} paused"
+      loading={!containersLoaded && !sysLoaded}
+      fetching={containersFetching && containersLoaded}
       icon={Box}
       variant="emerald"
       clickable
+      href={tabToPath("containers")}
       onclick={() => navigateTo("containers")}
     >
       <div class="flex items-center gap-1.5 text-[11px] font-mono">
@@ -799,9 +811,12 @@
       title="Active Stacks"
       value="{activeStacks} / {totalStacks}"
       subtitle="Docker Compose topologies"
+      loading={!stacksLoaded}
+      fetching={stacksFetching && stacksLoaded}
       icon={Layers}
       variant="violet"
       clickable
+      href={tabToPath("stacks")}
       onclick={() => navigateTo("stacks")}
     />
 
@@ -809,26 +824,34 @@
     <MetricCard
       title="Images"
       value={totalImages}
-      subtitle="{formatBytes(totalImageSize)} cached locally"
+      subtitle={imagesLoaded ? `${formatBytes(totalImageSize)} cached locally` : 'Fetching image cache...'}
+      loading={!imagesLoaded && !sysLoaded}
+      fetching={imagesFetching && imagesLoaded}
       icon={Disc}
       variant="cyan"
       clickable
+      href={tabToPath("images")}
       onclick={() => navigateTo("images")}
-      badge={totalImageSize > 0 ? formatBytes(totalImageSize) : "0 B"}
+      badge={imagesLoaded && totalImageSize > 0 ? formatBytes(totalImageSize) : undefined}
     />
 
     <!-- Volumes Card -->
     <MetricCard
       title="Volumes"
       value={totalVolumes}
-      subtitle={totalVolumeSize > 0
-        ? `${formatBytes(totalVolumeSize)} disk usage`
-        : "Persistent storage mounts"}
+      subtitle={volumesFetching && !volumesLoaded
+        ? "Fetching volume usage..."
+        : totalVolumeSize > 0
+          ? `${formatBytes(totalVolumeSize)} disk usage`
+          : "Persistent storage mounts"}
+      loading={!volumesLoaded}
+      fetching={volumesFetching && volumesLoaded}
       icon={HardDrive}
       variant="amber"
       clickable
+      href={tabToPath("volumes")}
       onclick={() => navigateTo("volumes")}
-      badge={totalVolumeSize > 0 ? formatBytes(totalVolumeSize) : "Named"}
+      badge={volumesLoaded && totalVolumeSize > 0 ? formatBytes(totalVolumeSize) : volumesLoaded ? "Named" : undefined}
     />
 
     <!-- Networks Card -->
@@ -836,9 +859,12 @@
       title="Networks"
       value={totalNetworks}
       subtitle="Virtual bridges & overlays"
+      loading={!networksLoaded}
+      fetching={networksFetching && networksLoaded}
       icon={Network}
       variant="slate"
       clickable
+      href={tabToPath("networks")}
       onclick={() => navigateTo("networks")}
     />
   </div>
@@ -866,30 +892,37 @@
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onclick={() => navigateTo("containers")}
+          <a
+            href={tabToPath("containers")}
+            onclick={(e) => handleNavLink(e, "containers")}
             class="text-xs font-semibold text-cyan-400 hover:text-cyan-300 flex items-center gap-1 transition"
           >
             <span>View All</span>
             <ExternalLink class="w-3 h-3" />
-          </button>
+          </a>
         </div>
 
-        {#if containers.length === 0}
+        {#if !containersLoaded && containersFetching}
+          <div class="py-12 text-center text-slate-400 space-y-3">
+            <LoaderCircle class="w-7 h-7 mx-auto text-violet-400 animate-spin" />
+            <p class="text-xs font-mono">
+              Fetching containers from Docker host...
+            </p>
+          </div>
+        {:else if containers.length === 0}
           <div class="py-12 text-center text-slate-400 space-y-3">
             <Box class="w-8 h-8 mx-auto text-slate-600" />
             <p class="text-xs">
               No active containers found on this Docker host.
             </p>
-            <button
-              type="button"
-              onclick={() => navigateTo("containers")}
+            <a
+              href={tabToPath("containers")}
+              onclick={(e) => handleNavLink(e, "containers")}
               class="px-3.5 py-1.5 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-medium shadow-[0_0_12px_rgba(124,58,237,0.3)] transition inline-flex items-center gap-1.5"
             >
               <Plus class="w-3.5 h-3.5" />
               Launch First Container
-            </button>
+            </a>
           </div>
         {:else}
           <div class="mt-4 divide-y divide-white/[0.05]">

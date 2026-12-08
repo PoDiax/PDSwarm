@@ -66,12 +66,12 @@ func HandleSystemInfo(ds *docker.Service) http.HandlerFunc {
 			return
 		}
 
-		engine := ds.GetEngineInfo(r.Context())
+		engine := ds.GetEngineInfoFromSystemInfo(r.Context(), &info)
 		cpuPercent, memUsed, memPercent := SampleHostTelemetry()
 
 		memTotal := info.MemTotal
-		if memTotal <= 0 && globalHostStats.memTotalBytes > 0 {
-			memTotal = globalHostStats.memTotalBytes
+		if memTotal <= 0 {
+			memTotal = HostMemoryTotalBytes()
 		}
 
 		ncpu := info.NCPU

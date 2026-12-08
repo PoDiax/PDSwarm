@@ -15,6 +15,8 @@
   import SettingsView from './routes/Settings.svelte';
   import { auth } from './lib/stores/auth.svelte';
   import { environmentStore } from './lib/stores/environment.svelte';
+  import { resourceStore } from './lib/stores/resources.svelte';
+  import { tasksStore } from './lib/stores/tasks.svelte';
   import {
     Box,
     Layers,
@@ -24,51 +26,84 @@
     Settings,
     Cpu,
   } from '@lucide/svelte';
-  import type { SystemInfo } from './lib/types';
   import { systemApi } from './lib/api';
+  import {
+    parseLocation,
+    tabToPath,
+    containerPath,
+    stackPath,
+    shouldHandleSpaClick,
+  } from './lib/navigation';
 
-  let activeTab = $state('dashboard');
-  let selectedContainerId = $state<string | null>(null);
-  let isStackEditorOpen = $state(false);
-  let selectedStackName = $state<string | null>(null);
+  const initialRoute =
+    typeof window !== 'undefined'
+      ? parseLocation(window.location.pathname)
+      : {
+          activeTab: 'dashboard',
+          selectedContainerId: null,
+          isStackEditorOpen: false,
+          selectedStackName: null,
+        };
+
+  let activeTab = $state(initialRoute.activeTab);
+  let selectedContainerId = $state<string | null>(initialRoute.selectedContainerId);
+  let isStackEditorOpen = $state(initialRoute.isStackEditorOpen);
+  let selectedStackName = $state<string | null>(initialRoute.selectedStackName);
   let hostStatus = $state<'connected' | 'disconnected' | 'connecting'>('connected');
-  let hostVersion = $state('v27.0.3 (Engine)');
-  let systemInfo = $state<SystemInfo>({
-    Containers: 14,
-    ContainersRunning: 11,
-    ContainersPaused: 1,
-    ContainersStopped: 2,
-    Images: 28,
-    NCPU: 16,
-    MemTotal: 34359738368, // 32 GB
-    OperatingSystem: 'Linux 6.8 (x86_64)',
-    ServerVersion: 'Docker Engine 27.0.3',
-  });
+  let pingVersion = $state<string | null>(null);
+  let telemetryTimer: ReturnType<typeof setInterval> | null = null;
 
   const defaultVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.2.6';
-  let appVersion = $state<string>(defaultVersion);
+  const appVersion = $derived(
+    resourceStore.systemInfo?.version ||
+      resourceStore.systemInfo?.app_version ||
+      resourceStore.systemInfo?.pdswarm_version ||
+      pingVersion ||
+      defaultVersion
+  );
+  const hostVersion = $derived(
+    resourceStore.systemInfo?.server_version ||
+      resourceStore.systemInfo?.ServerVersion ||
+      'Engine Ready'
+  );
 
-  async function loadTelemetry() {
+  async function loadTelemetry(force = false, silent = false) {
     try {
-      const ping = await systemApi.ping();
-      if (ping && (ping.status === 'OK' || ping.status === 'ok')) {
-        hostStatus = 'connected';
-        if (ping.version) {
-          appVersion = ping.version;
-        }
-      }
-      const info = await systemApi.getInfo();
-      if (info) {
-        systemInfo = info;
-        if (info.version || info.app_version || info.pdswarm_version) {
-          appVersion = info.version || info.app_version || info.pdswarm_version || appVersion;
-        }
-        if (info.server_version || info.ServerVersion) {
-          hostVersion = info.server_version || info.ServerVersion || 'Engine Ready';
+      const [pingRes] = await Promise.allSettled([
+        systemApi.ping(),
+        resourceStore.fetchSystemInfo({ force, silent }),
+      ]);
+      if (pingRes.status === 'fulfilled' && pingRes.value) {
+        const ping = pingRes.value;
+        if (ping.status === 'OK' || ping.status === 'ok') {
+          hostStatus = 'connected';
+          if (ping.version) {
+            pingVersion = ping.version;
+          }
         }
       }
     } catch {
       // Offline or mock mode in development
+    }
+  }
+
+  function startAuthenticatedSession(force = false) {
+    tasksStore.startPolling();
+    void loadTelemetry(force);
+    if (telemetryTimer) {
+      clearInterval(telemetryTimer);
+    }
+    telemetryTimer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void loadTelemetry(true, true);
+    }, 1000);
+  }
+
+  function stopAuthenticatedSession() {
+    tasksStore.stopPolling();
+    if (telemetryTimer) {
+      clearInterval(telemetryTimer);
+      telemetryTimer = null;
     }
   }
 
@@ -81,7 +116,7 @@
     (async () => {
       await auth.checkAuth();
       if (!auth.needsSetup && (!auth.authEnabled || auth.isAuthenticated)) {
-        await loadTelemetry();
+        startAuthenticatedSession();
       }
     })();
 
@@ -89,13 +124,32 @@
       selectedContainerId = null;
       selectedStackName = null;
       isStackEditorOpen = false;
-      loadTelemetry();
+      resourceStore.reset();
+      void loadTelemetry(true);
     };
     window.addEventListener('pdswarm:environment-changed', handleEnvChange);
+
+    const handlePopState = () => {
+      const route = parseLocation(window.location.pathname);
+      activeTab = route.activeTab;
+      selectedContainerId = route.selectedContainerId;
+      isStackEditorOpen = route.isStackEditorOpen;
+      selectedStackName = route.selectedStackName;
+    };
+    window.addEventListener('popstate', handlePopState);
+
     return () => {
+      stopAuthenticatedSession();
       window.removeEventListener('pdswarm:environment-changed', handleEnvChange);
+      window.removeEventListener('popstate', handlePopState);
     };
   });
+
+  function pushPath(path: string) {
+    if (typeof window !== 'undefined' && window.location.pathname !== path) {
+      window.history.pushState(null, '', path);
+    }
+  }
 
   function handleNavigate(tab: string) {
     activeTab = tab;
@@ -106,25 +160,30 @@
       isStackEditorOpen = false;
       selectedStackName = null;
     }
+    pushPath(tabToPath(tab));
   }
 
   function handleSelectContainer(id: string) {
     selectedContainerId = id;
     activeTab = 'containers';
+    pushPath(containerPath(id));
   }
 
   function handleBackToContainers() {
     selectedContainerId = null;
+    pushPath(tabToPath('containers'));
   }
 
   function handleOpenNewStack() {
     selectedStackName = null;
     isStackEditorOpen = true;
+    pushPath(stackPath(null));
   }
 
   function handleOpenEditStack(name: string) {
     selectedStackName = name;
     isStackEditorOpen = true;
+    pushPath(stackPath(name));
   }
 
   function handleNavigateToStack(name: string) {
@@ -136,14 +195,18 @@
   function handleCloseStackEditor() {
     isStackEditorOpen = false;
     selectedStackName = null;
+    pushPath(tabToPath('stacks'));
   }
 
   function handleStackDeployed() {
     isStackEditorOpen = false;
     selectedStackName = null;
+    pushPath(tabToPath('stacks'));
   }
 
   async function handleLogout() {
+    stopAuthenticatedSession();
+    resourceStore.reset();
     await auth.logout();
   }
 </script>
@@ -158,9 +221,9 @@
     </div>
   </div>
 {:else if auth.needsSetup}
-  <Setup onComplete={() => loadTelemetry()} />
+  <Setup onComplete={() => startAuthenticatedSession(true)} />
 {:else if auth.authEnabled && !auth.isAuthenticated}
-  <Login onSuccess={() => loadTelemetry()} />
+  <Login onSuccess={() => startAuthenticatedSession(true)} />
 {:else}
   <Layout
     {activeTab}
@@ -247,12 +310,18 @@
         </div>
 
         <div class="pt-2">
-          <button
-            onclick={() => activeTab = 'dashboard'}
-            class="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold shadow-[0_0_15px_rgba(124,58,237,0.35)] transition"
+          <a
+            href="/"
+            onclick={(e) => {
+              if (shouldHandleSpaClick(e)) {
+                e.preventDefault();
+                handleNavigate('dashboard');
+              }
+            }}
+            class="inline-block px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold shadow-[0_0_15px_rgba(124,58,237,0.35)] transition"
           >
             &larr; Back to Dashboard
-          </button>
+          </a>
         </div>
       </div>
     {/if}

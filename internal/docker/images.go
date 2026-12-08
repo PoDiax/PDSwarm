@@ -5,12 +5,29 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/api/types/image"
 	"github.com/docker/docker/api/types/registry"
 )
+
+const (
+	imageUpdateCacheTTL        = 10 * time.Minute
+	imageUpdateUnknownCacheTTL = 2 * time.Minute
+)
+
+type imgUpdateCacheEntry struct {
+	info      *ImageUpdateInfo
+	expiresAt time.Time
+}
+
+type imgUpdateCall struct {
+	done chan struct{}
+	info *ImageUpdateInfo
+	err  error
+}
 
 var (
 	ErrImageRefRequired = errors.New("image reference is required")
@@ -136,16 +153,107 @@ type ImageUpdateInfo struct {
 	Error           string             `json:"error,omitempty"`
 }
 
+// isRawImageID reports whether ref is a raw digest/ID (e.g. "sha256:...", 64-char hex, or "<none>")
+// rather than a repository:tag reference suitable for registry DistributionInspect.
+func isRawImageID(ref string) bool {
+	if strings.HasPrefix(ref, "sha256:") || strings.HasPrefix(ref, "<none>") {
+		return true
+	}
+	if len(ref) == 64 && !strings.ContainsAny(ref, "/:") {
+		for i := 0; i < len(ref); i++ {
+			c := ref[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func cloneImageUpdateInfo(src *ImageUpdateInfo) *ImageUpdateInfo {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if len(src.Releases) > 0 {
+		cp.Releases = append([]ImageReleaseNote(nil), src.Releases...)
+	}
+	return &cp
+}
+
 // CheckImageUpdate compares the local image's digest with the registry's distribution manifest.
+// Results are cached in-memory with a TTL and concurrent duplicate checks are coalesced.
 func (s *Service) CheckImageUpdate(ctx context.Context, imageRef, authConfig string) (*ImageUpdateInfo, error) {
-	if s.cli == nil {
+	if s == nil || s.cli == nil {
 		return nil, errors.New("docker client not available")
 	}
 	imageRef = strings.TrimSpace(imageRef)
 	if imageRef == "" {
 		return nil, ErrImageRefRequired
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
+	cacheKey := imageRef + "\x00" + authConfig
+
+	s.imgUpdateMu.Lock()
+	if s.imgUpdateCache != nil {
+		if entry, ok := s.imgUpdateCache[cacheKey]; ok && time.Now().Before(entry.expiresAt) {
+			cached := cloneImageUpdateInfo(entry.info)
+			s.imgUpdateMu.Unlock()
+			return cached, nil
+		}
+	}
+	if s.imgUpdateInFlight != nil {
+		if call, ok := s.imgUpdateInFlight[cacheKey]; ok {
+			s.imgUpdateMu.Unlock()
+			select {
+			case <-call.done:
+				return cloneImageUpdateInfo(call.info), call.err
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+	}
+
+	if s.imgUpdateInFlight == nil {
+		s.imgUpdateInFlight = make(map[string]*imgUpdateCall)
+	}
+	call := &imgUpdateCall{done: make(chan struct{})}
+	s.imgUpdateInFlight[cacheKey] = call
+	s.imgUpdateMu.Unlock()
+
+	runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	info, err := s.checkImageUpdateUncached(runCtx, imageRef, authConfig)
+	cancel()
+
+	call.info = info
+	call.err = err
+
+	s.imgUpdateMu.Lock()
+	delete(s.imgUpdateInFlight, cacheKey)
+	if err == nil && info != nil {
+		if s.imgUpdateCache == nil {
+			s.imgUpdateCache = make(map[string]imgUpdateCacheEntry)
+		}
+		ttl := imageUpdateCacheTTL
+		if info.Status == "unknown" {
+			ttl = imageUpdateUnknownCacheTTL
+		}
+		s.imgUpdateCache[cacheKey] = imgUpdateCacheEntry{
+			info:      cloneImageUpdateInfo(info),
+			expiresAt: time.Now().Add(ttl),
+		}
+	}
+	s.imgUpdateMu.Unlock()
+	close(call.done)
+
+	return cloneImageUpdateInfo(info), err
+}
+
+func (s *Service) checkImageUpdateUncached(ctx context.Context, imageRef, authConfig string) (*ImageUpdateInfo, error) {
 	res := &ImageUpdateInfo{
 		ImageRef: imageRef,
 		Status:   "unknown",
@@ -186,6 +294,13 @@ func (s *Service) CheckImageUpdate(ctx context.Context, imageRef, authConfig str
 		}
 	}
 	res.LocalDigest = localDigest
+
+	// Skip DistributionInspect for raw image IDs or untagged local images (avoids "no manifest found for full image ID")
+	if isRawImageID(imageRef) || (len(inspect.RepoTags) == 0 && len(inspect.RepoDigests) == 0) {
+		res.Status = "unknown"
+		res.Message = "Cannot check updates for untagged image ID"
+		return res, nil
+	}
 
 	// 2. Query registry distribution manifest without pulling
 	dist, err := s.cli.DistributionInspect(ctx, imageRef, authConfig)

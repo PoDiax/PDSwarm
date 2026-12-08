@@ -1207,9 +1207,10 @@ func (s *Service) ExtractOrSynthesizeComposeDetails(ctx context.Context, stackNa
 }
 
 // EnqueueStackEnrichment enqueues a background non-blocking job to extract/synthesize compose details
-// and cache them for fast retrieval.
+// and cache them for fast retrieval. Duplicate in-flight requests for the same stack are coalesced
+// and concurrent enrichment workers are bounded.
 func (s *Service) EnqueueStackEnrichment(name string, containers []ContainerSummary) {
-	if s == nil || len(containers) == 0 {
+	if s == nil || len(containers) == 0 || name == "" {
 		return
 	}
 	cache := s.GetStackDetailCache()
@@ -1217,8 +1218,32 @@ func (s *Service) EnqueueStackEnrichment(name string, containers []ContainerSumm
 		return
 	}
 
+	s.enrichOnce.Do(func() {
+		s.enrichSem = make(chan struct{}, 2)
+	})
+
+	s.enrichMu.Lock()
+	if s.enrichActive == nil {
+		s.enrichActive = make(map[string]bool)
+	}
+	if s.enrichActive[name] {
+		s.enrichMu.Unlock()
+		return
+	}
+	s.enrichActive[name] = true
+	s.enrichMu.Unlock()
+
 	containersCopy := append([]ContainerSummary(nil), containers...)
 	go func() {
+		defer func() {
+			s.enrichMu.Lock()
+			delete(s.enrichActive, name)
+			s.enrichMu.Unlock()
+		}()
+
+		s.enrichSem <- struct{}{}
+		defer func() { <-s.enrichSem }()
+
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 

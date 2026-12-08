@@ -9,6 +9,7 @@
     strokeWidth?: number;
     color?: 'cyan' | 'violet' | 'emerald' | 'amber' | 'rose';
     unit?: string;
+    loading?: boolean;
     id?: string;
     class?: string;
   }
@@ -23,6 +24,7 @@
     strokeWidth = 12,
     color = 'cyan',
     unit = '%',
+    loading = false,
     id,
     class: className = '',
   }: Props = $props();
@@ -147,7 +149,7 @@
       />
 
       <!-- Glowing Active Stroke -->
-      {#if activeLength > 0}
+      {#if !loading && activeLength > 0}
         <circle
           {cx}
           {cy}
@@ -166,23 +168,35 @@
 
     <!-- Center Readout -->
     <div class="absolute inset-0 flex flex-col items-center justify-center text-center px-4 pointer-events-none">
-      <div class="flex items-baseline justify-center gap-0.5">
-        <span class="text-3xl font-black font-mono tracking-tight text-white drop-shadow-[0_0_12px_{scheme.glowColor}]">
-          {Math.round(clampedValue)}
+      {#if loading}
+        <span class="text-2xl font-black font-mono tracking-tight text-slate-500 animate-pulse">
+          —
         </span>
-        <span class="text-sm font-bold font-mono {scheme.textColor}">
-          {unit}
+        <span class="text-xs font-semibold uppercase tracking-wider text-slate-300 mt-1 max-w-[120px] truncate">
+          {label}
         </span>
-      </div>
+        <span class="text-[11px] font-mono text-cyan-400/80 mt-0.5 animate-pulse">
+          Fetching...
+        </span>
+      {:else}
+        <div class="flex items-baseline justify-center gap-0.5">
+          <span class="text-3xl font-black font-mono tracking-tight text-white drop-shadow-[0_0_12px_{scheme.glowColor}]">
+            {Math.round(clampedValue)}
+          </span>
+          <span class="text-sm font-bold font-mono {scheme.textColor}">
+            {unit}
+          </span>
+        </div>
 
-      <span class="text-xs font-semibold uppercase tracking-wider text-slate-300 mt-1 max-w-[120px] truncate">
-        {label}
-      </span>
-
-      {#if sublabel}
-        <span class="text-[11px] font-mono text-slate-400 mt-0.5 max-w-[120px] truncate">
-          {sublabel}
+        <span class="text-xs font-semibold uppercase tracking-wider text-slate-300 mt-1 max-w-[120px] truncate">
+          {label}
         </span>
+
+        {#if sublabel}
+          <span class="text-[11px] font-mono text-slate-400 mt-0.5 max-w-[120px] truncate">
+            {sublabel}
+          </span>
+        {/if}
       {/if}
     </div>
   </div>

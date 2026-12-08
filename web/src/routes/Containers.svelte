@@ -26,6 +26,7 @@
   import UpdateContainerModal from "../lib/components/UpdateContainerModal.svelte";
   import { containerApi, taskApi } from "../lib/api";
   import { imageUpdateStore } from "../lib/stores/imageUpdates.svelte";
+  import { resourceStore } from "../lib/stores/resources.svelte";
   import { tasksStore } from "../lib/stores/tasks.svelte";
   import type {
     Container,
@@ -42,10 +43,14 @@
   let { onSelectContainer, onNavigate, onNavigateToStack }: Props = $props();
 
   // State
-  let containers = $state<Container[]>([]);
-  let isLoading = $state(true);
+  const containers = $derived(resourceStore.containers);
+  const isLoading = $derived(
+    !resourceStore.loaded.containers && resourceStore.fetching.containers,
+  );
+  const isFetchingContainers = $derived(resourceStore.fetching.containers);
   let isRefreshing = $state(false);
-  let error = $state<string | null>(null);
+  let localError = $state<string | null>(null);
+  const error = $derived(localError || resourceStore.errors.containers);
   let feedbackMessage = $state<{
     type: "success" | "error" | "info";
     text: string;
@@ -254,39 +259,37 @@
 
   let refreshTimer: ReturnType<typeof setInterval> | null = null;
 
-  async function fetchContainers(silent = false) {
+  async function fetchContainers(silent = false, force = true) {
     if (!silent) isRefreshing = true;
-    error = null;
+    localError = null;
 
     try {
-      const data = await containerApi.list(true);
-      containers = data || [];
+      await resourceStore.fetchContainers({ force, silent });
       // Clean up selectedIds that no longer exist
-      const existingIds = new Set(containers.map((c) => c.Id));
+      const existingIds = new Set(resourceStore.containers.map((c) => c.Id));
       selectedIds = selectedIds.filter((id) => existingIds.has(id));
 
       // Automatically check updates for container images if needed/due
-      const imagesToCheck = containers.map((c) => c.Image).filter(Boolean);
+      const imagesToCheck = resourceStore.containers.map((c) => c.Image).filter(Boolean);
       if (imagesToCheck.length > 0) {
-        imageUpdateStore.checkIfNeeded(imagesToCheck);
+        void imageUpdateStore.checkIfNeeded(imagesToCheck);
       }
     } catch (err: unknown) {
       if (err instanceof Error) {
-        error = err.message;
+        localError = err.message;
       } else {
-        error = "Failed to load containers from Docker daemon.";
+        localError = "Failed to load containers from Docker daemon.";
       }
     } finally {
-      isLoading = false;
       isRefreshing = false;
     }
   }
 
   onMount(() => {
-    fetchContainers();
+    void fetchContainers(true, false);
     // Auto-refresh every 10 seconds
     refreshTimer = setInterval(() => {
-      fetchContainers(true);
+      void fetchContainers(true, true);
     }, 10000);
   });
 
@@ -598,6 +601,14 @@
         <span class="hidden sm:inline">Prune Stopped</span>
       </button>
 
+      <!-- Subtle Fetching Indicator -->
+      {#if (isFetchingContainers && containers.length > 0) || imageUpdateStore.isCheckingAny}
+        <span class="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/[0.04] border border-white/[0.08] text-[11px] font-mono text-cyan-400">
+          <LoaderCircle class="w-3 h-3 animate-spin" />
+          <span>{imageUpdateStore.isCheckingAny ? 'Checking updates...' : 'Fetching...'}</span>
+        </span>
+      {/if}
+
       <!-- Check Image Updates button -->
       <button
         type="button"
@@ -892,6 +903,7 @@
   <!-- Containers Table -->
   <ContainerTable
     containers={sortedContainers}
+    {isLoading}
     {selectedIds}
     {actionLoading}
     {sortKey}

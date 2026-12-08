@@ -23,7 +23,9 @@
     Globe,
   } from '@lucide/svelte';
   import { imageUpdateStore } from '../stores/imageUpdates.svelte';
+  import { containerPath, shouldHandleSpaClick } from '../navigation';
   import { getContainerCustomUrl, getPortOpenUrl, formatUrlBadge } from '../utils/portLink';
+  import ContextMenu, { type ContextMenuItem } from './ContextMenu.svelte';
   import type { Container } from '../types';
 
   export type ContainerSortKey = 'name' | 'status' | 'image' | 'created';
@@ -31,6 +33,7 @@
 
   interface Props {
     containers: Container[];
+    isLoading?: boolean;
     selectedIds?: string[];
     actionLoading?: Record<string, string>; // containerId -> action name
     sortKey?: ContainerSortKey;
@@ -48,6 +51,7 @@
 
   let {
     containers = [],
+    isLoading = false,
     selectedIds = [],
     actionLoading = {},
     sortKey,
@@ -153,6 +157,114 @@
     };
   }
 
+  let contextMenu = $state<{
+    open: boolean;
+    x: number;
+    y: number;
+    container: Container | null;
+  }>({ open: false, x: 0, y: 0, container: null });
+
+  function openContextMenu(e: MouseEvent, container: Container) {
+    e.preventDefault();
+    contextMenu = { open: true, x: e.clientX, y: e.clientY, container };
+  }
+
+  function closeContextMenu() {
+    if (contextMenu.open) {
+      contextMenu = { ...contextMenu, open: false };
+    }
+  }
+
+  const contextMenuItems = $derived.by<ContextMenuItem[]>(() => {
+    const c = contextMenu.container;
+    if (!c) return [];
+    const stateLower = (c.State || '').toLowerCase();
+    const isRunning = stateLower === 'running';
+    const isPaused = stateLower === 'paused';
+    const busy = Boolean(actionLoading[c.Id]);
+
+    const items: ContextMenuItem[] = [
+      {
+        label: 'Inspect Details',
+        icon: Eye,
+        onclick: () => onSelect?.(c.Id),
+      },
+      {
+        label: 'Open in New Tab',
+        icon: ExternalLink,
+        href: containerPath(c.Id),
+        target: '_blank',
+      },
+      { divider: true },
+      isRunning
+        ? {
+            label: 'Stop',
+            icon: Square,
+            disabled: busy,
+            onclick: () => onAction?.('stop', c.Id),
+          }
+        : {
+            label: 'Start',
+            icon: Play,
+            disabled: busy,
+            onclick: () => onAction?.('start', c.Id),
+          },
+      {
+        label: 'Restart',
+        icon: RotateCw,
+        disabled: busy,
+        onclick: () => onAction?.('restart', c.Id),
+      },
+    ];
+
+    if (isRunning || isPaused) {
+      items.push({
+        label: isPaused ? 'Resume' : 'Pause',
+        icon: isPaused ? Play : Pause,
+        disabled: busy,
+        onclick: () => onAction?.(isPaused ? 'unpause' : 'pause', c.Id),
+      });
+    }
+
+    if (onEdit) {
+      items.push({
+        label: 'Edit & Reconfigure',
+        icon: SlidersHorizontal,
+        disabled: busy,
+        onclick: () => onEdit(c),
+      });
+    }
+
+    if (onDuplicate) {
+      items.push({
+        label: 'Duplicate',
+        icon: Copy,
+        disabled: busy,
+        onclick: () => onDuplicate(c),
+      });
+    }
+
+    if (c.Image && imageUpdateStore.hasUpdate(c.Image) && onUpdateContainer) {
+      items.push({
+        label: 'Update & Recreate',
+        icon: CircleArrowUp,
+        disabled: busy,
+        onclick: () => onUpdateContainer(c),
+      });
+    }
+
+    items.push({ divider: true });
+    items.push({
+      label: 'Remove Container',
+      icon: Trash,
+      danger: true,
+      disabled: busy,
+      onclick: () => onAction?.('remove', c.Id),
+    });
+
+    return items;
+  });
+
   function formatRelativeTime(createdUnixSeconds: number): string {
     if (!createdUnixSeconds) return 'Unknown';
     const now = Math.floor(Date.now() / 1000);
@@ -171,7 +283,14 @@
 </script>
 
 <div class="w-full overflow-hidden rounded-2xl bg-[#12131c]/90 border border-white/[0.08] shadow-[0_4px_30px_rgba(0,0,0,0.5)] backdrop-blur-md">
-  {#if containers.length === 0}
+  {#if isLoading && containers.length === 0}
+    <div class="py-16 text-center space-y-3">
+      <LoaderCircle class="w-8 h-8 mx-auto text-violet-400 animate-spin" />
+      <p class="text-xs font-mono text-slate-400">
+        Fetching containers from Docker host...
+      </p>
+    </div>
+  {:else if containers.length === 0}
     <div class="py-16 text-center space-y-4">
       <div class="w-12 h-12 mx-auto rounded-2xl bg-violet-600/15 border border-violet-500/30 flex items-center justify-center text-violet-400 shadow-[0_0_20px_rgba(124,58,237,0.25)]">
         <Box class="w-6 h-6" />
@@ -307,8 +426,8 @@
               </button>
             </th>
 
-            <!-- Actions -->
-            <th class="py-3 px-4 text-right">Actions</th>
+            <!-- Hover Actions Anchor (0px width) -->
+            <th class="w-0 p-0 border-0" aria-label="Row actions"></th>
           </tr>
         </thead>
         <tbody class="divide-y divide-white/[0.05] text-xs">
@@ -325,6 +444,7 @@
             <tr
               class="group hover:bg-violet-950/20 transition cursor-pointer {isSelected ? 'bg-violet-900/15' : ''}"
               onclick={() => onSelect?.(container.Id)}
+              oncontextmenu={(e) => openContextMenu(e, container)}
             >
               <!-- Checkbox -->
               <td
@@ -352,18 +472,29 @@
               <td class="py-3.5 px-4">
                 <div class="flex items-center gap-2.5">
                   <div class="w-2 h-2 rounded-full shrink-0 {statusStyle.dot} {statusStyle.glow}"></div>
-                  <div class="min-w-0">
-                    <span class="font-semibold text-slate-100 group-hover:text-cyan-300 transition truncate block">
+                  <div class="min-w-0 max-w-[200px] xl:max-w-[240px]">
+                    <a
+                      href={containerPath(container.Id)}
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        if (shouldHandleSpaClick(e)) {
+                          e.preventDefault();
+                          onSelect?.(container.Id);
+                        }
+                      }}
+                      title={cleanName}
+                      class="font-semibold text-slate-100 group-hover:text-cyan-300 transition truncate block"
+                    >
                       {cleanName}
-                    </span>
+                    </a>
                     <div class="flex items-center gap-1.5 flex-wrap">
                       <span class="text-[11px] font-mono text-slate-500">
                         {container.Id.slice(0, 12)}
                       </span>
                       {#if stackName}
-                        <span class="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-violet-500/15 text-cyan-300 border border-violet-500/30 text-[9px] font-mono" title="Managed by Compose stack '{stackName}'">
-                          <Layers class="w-2.5 h-2.5 text-cyan-400" />
-                          <span>{stackName}</span>
+                        <span class="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-violet-500/15 text-cyan-300 border border-violet-500/30 text-[9px] font-mono max-w-[140px]" title="Managed by Compose stack '{stackName}'">
+                          <Layers class="w-2.5 h-2.5 text-cyan-400 shrink-0" />
+                          <span class="truncate">{stackName}</span>
                         </span>
                       {/if}
                     </div>
@@ -385,8 +516,8 @@
               </td>
 
               <!-- Image -->
-              <td class="py-3.5 px-4" onclick={(e) => e.stopPropagation()}>
-                <div class="space-y-1">
+              <td class="py-3.5 px-4 max-w-[220px] xl:max-w-[280px]" onclick={(e) => e.stopPropagation()}>
+                <div class="space-y-1 min-w-0">
                   <span class="font-mono text-[11px] text-slate-300 truncate block" title={container.Image}>
                     {container.Image}
                   </span>
@@ -498,27 +629,38 @@
                 {formatRelativeTime(container.Created)}
               </td>
 
-              <!-- Actions -->
+              <!-- Floating Hover Action Dock -->
               <td
-                class="py-3.5 px-4 text-right whitespace-nowrap"
+                class="w-0 p-0 sticky right-0 z-20 align-middle whitespace-nowrap"
                 onclick={(e) => e.stopPropagation()}
               >
-                <div class="inline-flex items-center gap-1 bg-[#0a0b10]/60 p-1 rounded-xl border border-white/[0.06]">
+                <div class="relative flex items-center justify-end">
+                  <div
+                    class="absolute right-3 inline-flex items-center gap-1 bg-slate-900/95 backdrop-blur-xl px-1.5 py-1 rounded-xl border border-white/10 shadow-xl transition-opacity duration-150 {currentAction
+                      ? 'opacity-100 pointer-events-auto'
+                      : 'opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto focus-within:opacity-100 focus-within:pointer-events-auto'}"
+                  >
                   {#if currentAction}
                     <div class="px-2 py-1 flex items-center gap-1.5 text-xs text-violet-400 font-mono">
                       <LoaderCircle class="w-3.5 h-3.5 animate-spin" />
                       <span class="capitalize text-[10px]">{currentAction}...</span>
                     </div>
                   {:else}
-                    <!-- Detail View button -->
-                    <button
-                      type="button"
-                      onclick={() => onSelect?.(container.Id)}
-                      class="p-1.5 rounded-lg hover:bg-white/10 text-slate-400 hover:text-white transition"
+                    <!-- Detail View link -->
+                    <a
+                      href={containerPath(container.Id)}
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        if (shouldHandleSpaClick(e)) {
+                          e.preventDefault();
+                          onSelect?.(container.Id);
+                        }
+                      }}
+                      class="p-1.5 rounded-lg hover:bg-white/10 text-slate-400 hover:text-white transition inline-flex items-center justify-center"
                       title="Inspect Details"
                     >
                       <Eye class="w-3.5 h-3.5" />
-                    </button>
+                    </a>
 
                     <!-- Start or Stop -->
                     {#if isRunning}
@@ -632,6 +774,7 @@
                       <Trash class="w-3.5 h-3.5" />
                     </button>
                   {/if}
+                  </div>
                 </div>
               </td>
             </tr>
@@ -641,3 +784,12 @@
     </div>
   {/if}
 </div>
+
+<ContextMenu
+  open={contextMenu.open}
+  x={contextMenu.x}
+  y={contextMenu.y}
+  title={contextMenu.container ? getCleanName(contextMenu.container.Names) : undefined}
+  items={contextMenuItems}
+  onClose={closeContextMenu}
+/>

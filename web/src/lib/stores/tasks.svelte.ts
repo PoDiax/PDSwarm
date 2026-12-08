@@ -30,12 +30,6 @@ class TasksStore {
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private isPolling = false;
 
-  constructor() {
-    if (typeof window !== 'undefined') {
-      this.startPolling();
-    }
-  }
-
   async fetchTasks(silent = true) {
     if (!silent) this.isLoading = true;
     try {

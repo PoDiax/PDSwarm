@@ -42,6 +42,7 @@
   let connectionStatus = $state<'connecting' | 'connected' | 'disconnected' | 'error'>('connecting');
   let currentStats = $state<ContainerStatsPayload | null>(null);
   let history = $state<TelemetryPoint[]>([]);
+  const isWaitingForStats = $derived(currentStats === null);
 
   // Rates (bytes per second)
   let netRxRate = $state<number>(0);
@@ -271,10 +272,17 @@
         </div>
 
         <div class="text-right">
-          <span class="text-xl font-mono font-bold text-cyan-400 drop-shadow-[0_0_10px_rgba(6,182,212,0.4)]">
-            {(currentStats?.cpu_percent ?? 0).toFixed(2)}%
-          </span>
-          <span class="text-[10px] font-mono text-slate-500 block">Avg: {cpuStatsSummary.avg.toFixed(1)}%</span>
+          {#if isWaitingForStats}
+            <span class="text-sm font-mono font-bold text-cyan-400/80 animate-pulse">
+              Fetching...
+            </span>
+            <span class="text-[10px] font-mono text-slate-500 block">Avg: —</span>
+          {:else}
+            <span class="text-xl font-mono font-bold text-cyan-400 drop-shadow-[0_0_10px_rgba(6,182,212,0.4)]">
+              {(currentStats?.cpu_percent ?? 0).toFixed(2)}%
+            </span>
+            <span class="text-[10px] font-mono text-slate-500 block">Avg: {cpuStatsSummary.avg.toFixed(1)}%</span>
+          {/if}
         </div>
       </div>
 
@@ -319,6 +327,14 @@
           {/if}
         </svg>
 
+        {#if history.length < 2}
+          <div class="absolute inset-0 flex items-center justify-center pointer-events-none">
+            <span class="text-[11px] font-mono text-cyan-400/80 animate-pulse">
+              {isWaitingForStats ? 'Fetching telemetry stream...' : 'Collecting initial samples...'}
+            </span>
+          </div>
+        {/if}
+
         <div class="absolute bottom-1 left-3 text-[10px] font-mono text-slate-500">60s ago</div>
         <div class="absolute bottom-1 right-3 text-[10px] font-mono text-cyan-400">Now</div>
       </div>
@@ -354,12 +370,21 @@
         </div>
 
         <div class="text-right">
-          <span class="text-xl font-mono font-bold text-violet-400 drop-shadow-[0_0_10px_rgba(168,85,247,0.4)]">
-            {(currentStats?.memory_mb ?? 0).toFixed(1)} MB
-          </span>
-          <span class="text-[10px] font-mono text-slate-500 block">
-            {(currentStats?.memory_percent ?? 0).toFixed(1)}% of limit
-          </span>
+          {#if isWaitingForStats}
+            <span class="text-sm font-mono font-bold text-violet-400/80 animate-pulse">
+              Fetching...
+            </span>
+            <span class="text-[10px] font-mono text-slate-500 block">
+              — of limit
+            </span>
+          {:else}
+            <span class="text-xl font-mono font-bold text-violet-400 drop-shadow-[0_0_10px_rgba(168,85,247,0.4)]">
+              {(currentStats?.memory_mb ?? 0).toFixed(1)} MB
+            </span>
+            <span class="text-[10px] font-mono text-slate-500 block">
+              {(currentStats?.memory_percent ?? 0).toFixed(1)}% of limit
+            </span>
+          {/if}
         </div>
       </div>
 
@@ -404,6 +429,14 @@
           {/if}
         </svg>
 
+        {#if history.length < 2}
+          <div class="absolute inset-0 flex items-center justify-center pointer-events-none">
+            <span class="text-[11px] font-mono text-violet-400/80 animate-pulse">
+              {isWaitingForStats ? 'Fetching telemetry stream...' : 'Collecting initial samples...'}
+            </span>
+          </div>
+        {/if}
+
         <div class="absolute bottom-1 left-3 text-[10px] font-mono text-slate-500">60s ago</div>
         <div class="absolute bottom-1 right-3 text-[10px] font-mono text-violet-400">Now</div>
       </div>
@@ -418,11 +451,11 @@
         </div>
         <div class="p-2 rounded-xl bg-[#0a0b10] border border-white/[0.04]">
           <span class="text-[10px] text-slate-500 block uppercase">Usage %</span>
-          <span class="text-violet-300 font-bold">{(currentStats?.memory_percent ?? 0).toFixed(1)}%</span>
+          <span class="text-violet-300 font-bold">{isWaitingForStats ? '—' : `${(currentStats?.memory_percent ?? 0).toFixed(1)}%`}</span>
         </div>
         <div class="p-2 rounded-xl bg-[#0a0b10] border border-white/[0.04]">
           <span class="text-[10px] text-slate-500 block uppercase">Raw</span>
-          <span class="text-slate-400 font-bold">{formatBytes(currentStats?.memory_usage ?? 0)}</span>
+          <span class="text-slate-400 font-bold">{isWaitingForStats ? '—' : formatBytes(currentStats?.memory_usage ?? 0)}</span>
         </div>
       </div>
     </div>
@@ -511,7 +544,7 @@
   <div class="p-4 rounded-2xl bg-[#12131c] border border-white/[0.08] grid grid-cols-2 sm:grid-cols-4 gap-4 font-mono text-xs">
     <div class="p-2 text-center">
       <span class="text-[10px] text-slate-500 uppercase block">Active PIDs</span>
-      <span class="text-sm font-bold text-cyan-400">{currentStats?.pids ?? 0}</span>
+      <span class="text-sm font-bold text-cyan-400">{isWaitingForStats ? '—' : (currentStats?.pids ?? 0)}</span>
     </div>
     <div class="p-2 text-center">
       <span class="text-[10px] text-slate-500 uppercase block">Samples Collected</span>
@@ -520,13 +553,13 @@
     <div class="p-2 text-center">
       <span class="text-[10px] text-slate-500 uppercase block">Network Total</span>
       <span class="text-sm font-bold text-emerald-400">
-        {formatBytes((currentStats?.network_rx ?? 0) + (currentStats?.network_tx ?? 0))}
+        {isWaitingForStats ? '—' : formatBytes((currentStats?.network_rx ?? 0) + (currentStats?.network_tx ?? 0))}
       </span>
     </div>
     <div class="p-2 text-center">
       <span class="text-[10px] text-slate-500 uppercase block">I/O Operations Total</span>
       <span class="text-sm font-bold text-amber-400">
-        {formatBytes((currentStats?.block_read ?? 0) + (currentStats?.block_write ?? 0))}
+        {isWaitingForStats ? '—' : formatBytes((currentStats?.block_read ?? 0) + (currentStats?.block_write ?? 0))}
       </span>
     </div>
   </div>

@@ -23,9 +23,11 @@
     Box,
     ArrowUpDown,
   } from '@lucide/svelte';
-  import { volumeApi, containerApi } from "../lib/api";
+  import { volumeApi } from "../lib/api";
+  import { resourceStore } from "../lib/stores/resources.svelte";
   import type { Volume, Container } from "../lib/types";
   import CreateVolumeModal from "../lib/components/CreateVolumeModal.svelte";
+  import ContextMenu, { type ContextMenuItem } from "../lib/components/ContextMenu.svelte";
 
   interface Props {
     onNavigate?: (tab: string) => void;
@@ -35,11 +37,17 @@
   let { onNavigate, onSelectContainer }: Props = $props();
 
   // State
-  let volumes = $state<Volume[]>([]);
-  let containers = $state<Container[]>([]);
-  let isLoading = $state(true);
+  const volumes = $derived(resourceStore.volumes);
+  const containers = $derived(resourceStore.containers);
+  const isLoading = $derived(
+    !resourceStore.loaded.volumes && resourceStore.fetching.volumes,
+  );
+  const isFetchingVolumes = $derived(
+    resourceStore.fetching.volumes || resourceStore.fetching.containers,
+  );
   let isRefreshing = $state(false);
-  let error = $state<string | null>(null);
+  let localError = $state<string | null>(null);
+  const error = $derived(localError || resourceStore.errors.volumes);
   let feedback = $state<{ type: "success" | "error"; message: string } | null>(
     null,
   );
@@ -67,6 +75,64 @@
   // Clipboard & Timers
   let copiedId = $state<string | null>(null);
   let refreshTimer: ReturnType<typeof setInterval> | null = null;
+
+  let contextMenu = $state<{
+    open: boolean;
+    x: number;
+    y: number;
+    volume: Volume | null;
+  }>({ open: false, x: 0, y: 0, volume: null });
+
+  function openContextMenu(e: MouseEvent, vol: Volume) {
+    e.preventDefault();
+    contextMenu = { open: true, x: e.clientX, y: e.clientY, volume: vol };
+  }
+
+  function closeContextMenu() {
+    if (contextMenu.open) {
+      contextMenu = { ...contextMenu, open: false };
+    }
+  }
+
+  const contextMenuItems = $derived.by<ContextMenuItem[]>(() => {
+    const vol = contextMenu.volume;
+    if (!vol) return [];
+    const attached = getContainersUsingVolume(vol.Name);
+    const items: ContextMenuItem[] = [
+      {
+        label: "Copy Volume Name",
+        icon: Copy,
+        onclick: () => copyToClipboard(vol.Name, `vol-name-${vol.Name}`),
+      },
+    ];
+    if (vol.Mountpoint) {
+      items.push({
+        label: "Copy Mountpoint",
+        icon: Folder,
+        onclick: () => copyToClipboard(vol.Mountpoint, `vol-mount-${vol.Name}`),
+      });
+    }
+    if (attached.length > 0 && onSelectContainer) {
+      const first = attached[0];
+      const firstName =
+        first.Names && first.Names[0]
+          ? first.Names[0].replace(/^\//, "")
+          : first.Id.slice(0, 12);
+      items.push({
+        label: `Open ${firstName}`,
+        icon: Box,
+        onclick: () => onSelectContainer(first.Id),
+      });
+    }
+    items.push({ divider: true });
+    items.push({
+      label: "Delete Volume",
+      icon: Trash,
+      danger: true,
+      onclick: () => openDeleteModal(vol),
+    });
+    return items;
+  });
 
   // Column Resizing State
   type VolumeColumnKey = 'name' | 'attached' | 'size' | 'driver' | 'mountpoint' | 'created';
@@ -236,37 +302,34 @@
     }, 4500);
   }
 
-  async function fetchVolumes(silent = false) {
+  async function fetchVolumes(silent = false, force = true) {
     if (!silent) isRefreshing = true;
-    error = null;
+    localError = null;
 
     try {
-      const [volResp, conts] = await Promise.all([
-        volumeApi.list(),
-        containerApi.list(true).catch(() => [] as Container[]),
+      await Promise.all([
+        resourceStore.fetchVolumes({ force, silent }),
+        resourceStore.fetchContainers({ force, silent }),
       ]);
-      volumes = volResp?.Volumes || [];
-      containers = conts || [];
 
       // Prune selectedNames that no longer exist
-      const existingNames = new Set(volumes.map((v) => v.Name));
+      const existingNames = new Set(resourceStore.volumes.map((v) => v.Name));
       selectedNames = selectedNames.filter((name) => existingNames.has(name));
     } catch (err: unknown) {
       if (err instanceof Error) {
-        error = err.message;
+        localError = err.message;
       } else {
-        error = "Failed to load Docker volumes.";
+        localError = "Failed to load Docker volumes.";
       }
     } finally {
-      isLoading = false;
       isRefreshing = false;
     }
   }
 
   onMount(() => {
-    fetchVolumes();
+    void fetchVolumes(true, false);
     refreshTimer = setInterval(() => {
-      fetchVolumes(true);
+      void fetchVolumes(true, true);
     }, 10000);
     setTimeout(syncDefaultWidthsToContainer, 60);
     window.addEventListener('resize', syncDefaultWidthsToContainer);
@@ -531,9 +594,16 @@
         <span>Prune Unused</span>
       </button>
 
+      {#if isFetchingVolumes && volumes.length > 0}
+        <span class="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/[0.04] border border-white/[0.08] text-[11px] font-mono text-cyan-400">
+          <LoaderCircle class="w-3 h-3 animate-spin" />
+          <span>Fetching...</span>
+        </span>
+      {/if}
+
       <!-- Refresh Button -->
       <button
-        onclick={() => fetchVolumes()}
+        onclick={() => fetchVolumes(false, true)}
         disabled={isRefreshing}
         class="p-2 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] text-slate-300 border border-white/10 transition cursor-pointer"
         title="Refresh volumes"
@@ -956,20 +1026,18 @@
               <!-- Auto-expanding Flex Spacer to absorb excess width without scaling data columns -->
               <th class="p-0 border-0 pointer-events-none"></th>
 
-              <!-- Actions (Sticky Right, Static Fixed Width) -->
-              <th
-                class="py-3 px-4 font-semibold text-right sticky right-0 z-20 bg-[#0c0d14] border-l border-white/[0.08] shadow-[-10px_0_15px_rgba(0,0,0,0.5)] whitespace-nowrap w-20 min-w-[80px] max-w-[80px] shrink-0"
-                style="width: 80px; min-width: 80px; max-width: 80px;"
-              >
-                Actions
-              </th>
+              <!-- Floating Hover Actions Anchor (0px width) -->
+              <th class="w-0 p-0 border-0" aria-label="Row actions"></th>
             </tr>
           </thead>
           <tbody class="divide-y divide-white/[0.04]">
             {#each filteredVolumes as vol (vol.Name)}
               {@const attached = getContainersUsingVolume(vol.Name)}
               {@const isSelected = selectedNames.includes(vol.Name)}
-              <tr class="hover:bg-white/[0.02] transition-colors group {isSelected ? 'bg-violet-950/20' : ''}">
+              <tr
+                class="hover:bg-white/[0.02] transition-colors group {isSelected ? 'bg-violet-950/20' : ''}"
+                oncontextmenu={(e) => openContextMenu(e, vol)}
+              >
                 <!-- Row Checkbox -->
                 <td
                   class="py-3 px-4 text-center w-11 min-w-[44px] max-w-[44px]"
@@ -1148,19 +1216,20 @@
                 <!-- Auto-expanding Flex Spacer -->
                 <td class="p-0 border-0 pointer-events-none"></td>
 
-                <!-- Actions (Sticky Right, Static Fixed Width) -->
-                <td
-                  class="py-3 px-4 text-right whitespace-nowrap sticky right-0 z-10 bg-[#12131c] group-hover:bg-[#181926] border-l border-white/[0.08] shadow-[-10px_0_15px_rgba(0,0,0,0.5)] w-20 min-w-[80px] max-w-[80px] shrink-0"
-                  style="width: 80px; min-width: 80px; max-width: 80px;"
-                >
-                  <button
-                    onclick={() => openDeleteModal(vol)}
-                    class="p-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/20 hover:border-rose-500/40 transition cursor-pointer"
-                    title="Delete volume"
-                    aria-label="Delete volume"
-                  >
-                    <Trash class="w-3.5 h-3.5" />
-                  </button>
+                <!-- Floating Hover Action Dock -->
+                <td class="w-0 p-0 sticky right-0 z-20 align-middle whitespace-nowrap" onclick={(e) => e.stopPropagation()}>
+                  <div class="relative flex items-center justify-end">
+                    <div class="absolute right-3 inline-flex items-center gap-1 bg-slate-900/95 backdrop-blur-xl px-1.5 py-1 rounded-xl border border-white/10 shadow-xl transition-opacity duration-150 opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto focus-within:opacity-100 focus-within:pointer-events-auto">
+                      <button
+                        onclick={() => openDeleteModal(vol)}
+                        class="p-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/20 hover:border-rose-500/40 transition cursor-pointer"
+                        title="Delete volume"
+                        aria-label="Delete volume"
+                      >
+                        <Trash class="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
                 </td>
               </tr>
             {/each}
@@ -1525,3 +1594,12 @@
     </div>
   </div>
 {/if}
+
+<ContextMenu
+  open={contextMenu.open}
+  x={contextMenu.x}
+  y={contextMenu.y}
+  title={contextMenu.volume?.Name}
+  items={contextMenuItems}
+  onClose={closeContextMenu}
+/>

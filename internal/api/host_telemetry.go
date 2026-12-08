@@ -125,3 +125,10 @@ func (h *hostStatsSampler) sample() (float64, int64, float64) {
 func SampleHostTelemetry() (float64, int64, float64) {
 	return globalHostStats.sample()
 }
+
+// HostMemoryTotalBytes returns the last sampled host memory total in bytes safely.
+func HostMemoryTotalBytes() int64 {
+	globalHostStats.mu.Lock()
+	defer globalHostStats.mu.Unlock()
+	return globalHostStats.memTotalBytes
+}

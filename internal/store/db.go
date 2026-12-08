@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	bbolt "go.etcd.io/bbolt"
@@ -101,7 +102,10 @@ type Store interface {
 
 // BoltStore implements Store using pure-Go bbolt embedded database.
 type BoltStore struct {
-	db *bbolt.DB
+	db               *bbolt.DB
+	defaultEnvMu     sync.RWMutex
+	defaultEnv       *Environment
+	defaultEnvCached bool
 }
 
 var _ Store = (*BoltStore)(nil)

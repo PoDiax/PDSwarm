@@ -80,7 +80,7 @@
       onToggleSidebar={toggleMobileSidebar}
     />
 
-    <main class="flex-1 min-h-0 w-full max-w-7xl mx-auto flex flex-col {activeTab === 'templates' ? 'p-3 md:p-5 overflow-hidden' : 'p-4 md:p-8 overflow-y-auto'}">
+    <main class="flex-1 min-h-0 w-full max-w-[1680px] mx-auto flex flex-col {activeTab === 'templates' ? 'p-3 md:p-5 overflow-hidden' : 'p-4 md:p-8 overflow-y-auto'}">
       {#if children}
         {@render children()}
       {/if}

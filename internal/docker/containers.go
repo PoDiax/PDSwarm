@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
@@ -337,5 +338,28 @@ func (s *Service) CreateContainer(ctx context.Context, req CreateContainerReques
 }
 
 func (s *Service) SystemInfo(ctx context.Context) (system.Info, error) {
-	return s.cli.Info(ctx)
+	if s == nil || s.cli == nil {
+		return system.Info{}, errors.New("docker service not available")
+	}
+
+	s.sysInfoMu.Lock()
+	if s.sysInfoCached != nil && time.Now().Before(s.sysInfoExp) {
+		cached := *s.sysInfoCached
+		s.sysInfoMu.Unlock()
+		return cached, nil
+	}
+	s.sysInfoMu.Unlock()
+
+	info, err := s.cli.Info(ctx)
+	if err != nil {
+		return system.Info{}, err
+	}
+
+	s.sysInfoMu.Lock()
+	copyInfo := info
+	s.sysInfoCached = &copyInfo
+	s.sysInfoExp = time.Now().Add(2 * time.Second)
+	s.sysInfoMu.Unlock()
+
+	return info, nil
 }

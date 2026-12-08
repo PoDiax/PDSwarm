@@ -44,6 +44,22 @@ func HandleContainerStatsWS(s *docker.Service) http.HandlerFunc {
 			}
 		}()
 
+		// Send an immediate one-shot stats snapshot (~6ms) so memory/network/pids render
+		// right away without waiting ~1s for the first streaming stats frame.
+		if oneShotResp, osErr := s.RawClient().ContainerStatsOneShot(ctx, containerID); osErr == nil {
+			var osStats container.StatsResponse
+			decErr := json.NewDecoder(oneShotResp.Body).Decode(&osStats)
+			_ = oneShotResp.Body.Close()
+			if decErr == nil {
+				payload := CalculateStatsSnapshot(&osStats)
+				if data, mErr := json.Marshal(payload); mErr == nil {
+					if wErr := c.Write(ctx, websocket.MessageText, data); wErr != nil {
+						return
+					}
+				}
+			}
+		}
+
 		statsResp, err := s.RawClient().ContainerStats(ctx, containerID, true)
 		if err != nil {
 			_ = c.Write(ctx, websocket.MessageText, []byte(`{"error":"`+err.Error()+`"}`))

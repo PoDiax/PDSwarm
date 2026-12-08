@@ -186,6 +186,33 @@ func HandleCheckImageUpdatesBatch(st store.Store, ds *docker.Service) http.Handl
 			return
 		}
 
+		// Pre-fetch registry credentials once instead of scanning the store per image
+		var explicitAuth string
+		var registriesByHost map[string]string
+		if st != nil {
+			if req.RegistryID != "" {
+				if reg, err := st.GetRegistry(req.RegistryID); err == nil && reg != nil && (reg.Username != "" || reg.Password != "") {
+					explicitAuth = docker.EncodeRegistryAuth(reg.Username, reg.Password, reg.URL)
+				}
+			} else if regs, err := st.ListRegistries(); err == nil && len(regs) > 0 {
+				registriesByHost = make(map[string]string, len(regs))
+				for _, reg := range regs {
+					if reg != nil && (reg.Username != "" || reg.Password != "") {
+						host := strings.ToLower(strings.TrimRight(strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(reg.URL), "https://"), "http://"), "/"))
+						if idx := strings.Index(host, "/"); idx != -1 {
+							host = host[:idx]
+						}
+						if host == "index.docker.io" || host == "registry-1.docker.io" {
+							host = "docker.io"
+						}
+						if _, exists := registriesByHost[host]; !exists {
+							registriesByHost[host] = docker.EncodeRegistryAuth(reg.Username, reg.Password, reg.URL)
+						}
+					}
+				}
+			}
+		}
+
 		// Worker pool for concurrency (up to 8 concurrent checks)
 		maxWorkers := 8
 		if len(uniqueImages) < maxWorkers {
@@ -206,20 +233,13 @@ func HandleCheckImageUpdatesBatch(st store.Store, ds *docker.Service) http.Handl
 			go func() {
 				defer wg.Done()
 				for ref := range jobs {
-					var authConfig string
-					if st != nil {
-						var reg *store.Registry
-						if req.RegistryID != "" {
-							reg, _ = st.GetRegistry(req.RegistryID)
-						} else {
-							domain := extractImageDomain(ref)
-							if domain != "" {
-								reg, _ = st.GetRegistryByURL(domain)
-							}
+					authConfig := explicitAuth
+					if authConfig == "" && len(registriesByHost) > 0 {
+						domain := strings.ToLower(extractImageDomain(ref))
+						if domain == "index.docker.io" || domain == "registry-1.docker.io" {
+							domain = "docker.io"
 						}
-						if reg != nil && (reg.Username != "" || reg.Password != "") {
-							authConfig = docker.EncodeRegistryAuth(reg.Username, reg.Password, reg.URL)
-						}
+						authConfig = registriesByHost[domain]
 					}
 
 					checkCtx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
